@@ -86,6 +86,8 @@ def api(w, route, payload=None, method=None) -> Any:
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError('fixture assertions must not be disabled')
     os.umask(0o077)
     ROOT.mkdir(mode=0o700); DATA.mkdir(); CORE.mkdir()
     guard=os.environ.get('HUB_LOCAL_GUARD')
@@ -111,24 +113,49 @@ def main():
         TOK[w]=api(w,'start',dict(unlockPassword=PW))['token']
         wait(w+' running',lambda:api(w,'info').get('running'))
         ids[w]=api(w,'node/connection-info')['pubkey']; event('hub-started',hub=w,node_id=ids[w])
-    (DATA/'auth.json').write_text(json.dumps({'A':TOK['A'],'B':TOK['B'],'password':PW}))
+    if os.environ.get('REGTEST_A_PAYS_B')!='1':
+        (DATA/'auth.json').write_text(json.dumps({'A':TOK['A'],'B':TOK['B'],'password':PW}))
     (DATA/'B.seed').write_text(api('B','mnemonic',{'unlockPassword':PW})['mnemonic']+'\n')
-    addr=api('B','wallet/address'); assert addr.startswith('bcrt1')
+    exact=os.environ.get('REGTEST_A_PAYS_B')=='1'
+    opener,recipient=('A','B') if exact else ('B','A')
+    addr=api(opener,'wallet/address'); assert addr.startswith('bcrt1')
     for _ in range(2): rpc('sendtoaddress',addr,'0.02'); mine(1)
-    wait('B funding',lambda:api('B','balances')['onchain']['spendable']>=4000000)
+    wait('opener funding',lambda:api(opener,'balances')['onchain']['spendable']>=4000000)
     api('B','peers',dict(pubkey=ids['A'],address='127.0.0.1',port=19860+OFFSET))
     for n in (1,2):
-        tx=api('B','channels',dict(pubkey=ids['A'],amountSats=600000,public=False))['fundingTxId']
+        capacity=90000 if exact and n==1 else 600000
+        tx=api(opener,'channels',dict(pubkey=ids[recipient],amountSats=capacity,public=False))['fundingTxId']
         wait('funding mempool',lambda:tx in rpc('getrawmempool')); mine(8)
         wait('channel active',lambda:sum(c['active'] for c in api('B','channels'))==n)
-        event('channel-active',funding_txid=tx)
+        event('channel-active',funding_txid=tx,opener=opener,capacity_sat=capacity)
+        if exact and n==1:
+            wait('first channel usable for sender',lambda:any(c['active'] for c in api('A','channels')))
+            invoice=api('B','invoices',dict(amount=50000000,description='local regtest one'))
+            paid=api('A','payments/'+invoice['invoice'],{}); assert paid['state']=='settled' and paid['amount']==50000000
+            event('payment-settled',sender='A',recipient='B',amount_sat=50000,payment_hash=paid['paymentHash'])
     scb=sorted((DATA/'B/ldk/static_channel_backups').glob('*.json'))[-1]
     shutil.copyfile(scb,DATA/'B.scb.json'); (DATA/'B.scb.json').chmod(0o400)
-    invoice=api('A','invoices',dict(amount=30000000,description='local regtest'))
-    paid=api('B','payments/'+invoice['invoice'],{})
-    assert paid['state']=='settled';event('payment-settled',payment_hash=paid['paymentHash'])
+    amount=50000000 if exact else 30000000
+    wait('all channels usable for sender',lambda:sum(c['active'] for c in api(opener,'channels'))==2)
+    invoice=api(recipient,'invoices',dict(amount=amount,description='local regtest'))
+    paid=api(opener,'payments/'+invoice['invoice'],{})
+    assert paid['state']=='settled' and paid['amount']==amount
+    event('payment-settled',sender=opener,recipient=recipient,amount_sat=amount//1000,payment_hash=paid['paymentHash'])
     chans=api('B','channels'); outs=[dict(txid=c['fundingTxId'],vout=c['fundingTxVout'],channel_id=c['id']) for c in chans];
-    stop('B'); (DATA/'B').rename(DATA/'B.offline-do-not-restore');event('B-wiped-from-active-path')
+    stop('B')
+    if exact:
+        balances=[c['localBalance']//1000 for c in chans]; assert len(balances)==2 and min(balances)>1000
+        event('B-channel-balances',hub_estimate_sat=balances)
+        # ROOT was exclusively created above. Require the exact private, owned,
+        # nonsymlinked tree; retain only the intentionally exported seed and SCB.
+        victim=DATA/'B'; assert victim==ROOT/'private'/'B' and victim.resolve()==victim
+        for directory in (ROOT, DATA, victim):
+            assert directory.is_dir() and not directory.is_symlink() and directory.stat().st_uid==os.getuid() and directory.stat().st_mode & 0o077==0
+        assert shutil.rmtree.avoids_symlink_attacks and (victim/'ldk').is_dir() and (victim/'nwc.db').is_file()
+        shutil.rmtree(victim); assert not os.path.lexists(victim)
+        event('B-directory-deleted',archived=False,exists_after=False)
+    else:
+        (DATA/'B').rename(DATA/'B.offline-do-not-restore');event('B-wiped-from-active-path')
     # Hub's decimal user-channel ID is local to each endpoint. Use A's ID.
     a_channel=next(c for c in api('A','channels') if c['fundingTxId']==outs[0]['txid'])
     api('A','peers/'+ids['B']+'/channels/'+a_channel['id']+'?force=true',method='DELETE')
