@@ -34,7 +34,8 @@ const CLOSE_WAIT_LIMIT: Duration = Duration::from_secs(3 * 60 * 60);
 ///
 /// Without a backup file this is the only place the channel IDs appear: LDK answers
 /// a peer's `channel_reestablish` for a channel we don't know by itself and
-/// does not report it through an event.
+/// does not report it through an event. The wording of that line belongs to
+/// LDK, so `ldk-node` is pinned to a revision in `Cargo.toml`.
 static CLOSURE_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const CLOSURE_REQUEST_LOG_PREFIX: &str = "Sending bogus ChannelReestablish for unknown channel ";
 
@@ -429,9 +430,9 @@ fn scan_and_sweep(
     rx: &mpsc::Receiver<()>,
 ) -> Result<()> {
     let other_channels_hint = if peers_contacted {
-        "For channels with peers you did not enter, run again in a new folder with their addresses."
+        "If you have open channels with other peers, run again in a new folder with their addresses."
     } else {
-        "To close channels that are still open, run again in a new folder and enter the address of each channel peer (--peer-address <node_id>@<host>:<port>), or ask the peer to force-close."
+        "If you have channels that are still open, run again in a new folder and enter the address of each channel peer (--peer-address <node_id>@<host>:<port>), or ask the peer to force-close."
     };
     check_stop(rx)?;
     let count = u32::from(ldk_node::lightning::sign::STATIC_PAYMENT_KEY_COUNT);
@@ -516,7 +517,7 @@ fn scan_and_sweep(
     println!(
         "Recovery completed successfully. {recovered} sats were recovered to your on-chain wallet."
     );
-    println!("If you had other channels: {other_channels_hint}");
+    println!("{other_channels_hint}");
     Ok(())
 }
 
