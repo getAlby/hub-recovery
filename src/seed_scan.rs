@@ -17,7 +17,12 @@ use ldk_node::lightning::{
 };
 use reqwest::{Client, RequestBuilder};
 use serde::{de::DeserializeOwned, Deserialize};
-use std::{collections::HashSet, str::FromStr, time::Duration};
+use std::{
+    collections::HashSet,
+    io::{IsTerminal, Write},
+    str::FromStr,
+    time::Duration,
+};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -48,6 +53,69 @@ pub fn validate_endpoint(url: &Url) -> Result<()> {
         "use an Esplora base URL without credentials, query, or fragment"
     );
     Ok(())
+}
+
+/// A non-success HTTP status from Esplora.
+#[derive(Debug)]
+struct HttpStatus {
+    status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
+}
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Esplora returned HTTP {}", self.status)
+    }
+}
+impl std::error::Error for HttpStatus {}
+
+/// Waits before each retry of a failed read; about three minutes in total.
+const RETRY_DELAYS_SECS: [u64; 10] = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30];
+/// Longest wait a server's `Retry-After` header can ask for.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
+
+/// Returns how long to wait before retrying after `error`, or `None` if the
+/// error is permanent or the retries are used up. Rate limits (HTTP 429),
+/// server errors (5xx) and network failures are temporary.
+fn retry_delay(error: &anyhow::Error, attempt: usize) -> Option<Duration> {
+    let backoff = Duration::from_secs(*RETRY_DELAYS_SECS.get(attempt)?);
+    if let Some(http) = error.downcast_ref::<HttpStatus>() {
+        let temporary =
+            http.status == reqwest::StatusCode::TOO_MANY_REQUESTS || http.status.is_server_error();
+        return temporary.then(|| http.retry_after.map_or(backoff, |d| d.min(MAX_RETRY_AFTER)));
+    }
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_request() || e.is_body())
+        .then_some(backoff)
+}
+
+/// Runs a read-only Esplora request, retrying temporary failures with backoff
+/// so that a rate limit does not discard a long scan. Never use it for a
+/// broadcast: a lost reply does not mean the transaction was not accepted.
+fn with_retry<T>(check_stop: impl Fn() -> Result<()>, op: impl Fn() -> Result<T>) -> Result<T> {
+    let mut attempt = 0;
+    loop {
+        let error = match op() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let Some(delay) = retry_delay(&error, attempt) else {
+            return Err(error);
+        };
+        attempt += 1;
+        log::warn!("Esplora request failed, retrying in {delay:?}: {error:#}");
+        println!(
+            "Esplora request failed ({error:#}). Retrying in {} seconds (attempt {attempt} of {})...",
+            delay.as_secs(),
+            RETRY_DELAYS_SECS.len()
+        );
+        let end = std::time::Instant::now() + delay;
+        while std::time::Instant::now() < end {
+            check_stop()?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        check_stop()?;
+    }
 }
 
 struct Backend {
@@ -82,11 +150,18 @@ impl Backend {
                 .await
                 .map_err(|e| e.without_url())
                 .context("Esplora request failed")?;
-            ensure!(
-                response.status().is_success(),
-                "Esplora returned HTTP {}",
-                response.status()
-            );
+            if !response.status().is_success() {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse().ok())
+                    .map(Duration::from_secs);
+                return Err(anyhow::Error::new(HttpStatus {
+                    status: response.status(),
+                    retry_after,
+                }));
+            }
             let mut bytes = Vec::new();
             while let Some(chunk) = response
                 .chunk()
@@ -117,6 +192,19 @@ impl Backend {
         );
         Ok(())
     }
+    /// Like `bytes`, but a missing resource (HTTP 404) is `None` rather than an error.
+    fn optional(&self, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        match self.bytes(self.get(path), limit) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e)
+                if e.downcast_ref::<HttpStatus>()
+                    .is_some_and(|h| h.status == reqwest::StatusCode::NOT_FOUND) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
     fn confirmed_unspent(&self, outpoint: OutPoint) -> Result<()> {
         #[derive(Deserialize)]
         struct Spend {
@@ -137,6 +225,60 @@ impl Backend {
 #[derive(Deserialize)]
 struct Status {
     confirmed: bool,
+}
+/// Watches funding outputs of channels a peer was asked to close.
+pub struct CloseWatch(Backend);
+impl CloseWatch {
+    /// Funding output indices tried when resolving a channel ID.
+    const MAX_FUNDING_VOUT: u16 = 16;
+
+    pub fn new(esplora: &Url) -> Result<Self> {
+        Ok(Self(Backend::new(esplora)?))
+    }
+    /// Finds the funding output of a channel from its v1 channel ID (the funding txid
+    /// with the output index XORed into the last two bytes). Returns `None` if no such
+    /// transaction exists, e.g. for a v2 channel ID.
+    pub fn funding_outpoint(&self, channel_id: &[u8; 32]) -> Result<Option<OutPoint>> {
+        for vout in 0..Self::MAX_FUNDING_VOUT {
+            let mut bytes = *channel_id;
+            bytes[30] ^= (vout >> 8) as u8;
+            bytes[31] ^= vout as u8;
+            let txid = Txid::from_byte_array(bytes);
+            let path = format!("/tx/{txid}/raw");
+            let Some(raw) = with_retry(|| Ok(()), || self.0.optional(&path, 4_000_000))? else {
+                continue;
+            };
+            let tx: Transaction = consensus::deserialize(&raw)?;
+            ensure!(
+                tx.compute_txid() == txid,
+                "Esplora returned wrong funding transaction"
+            );
+            if tx
+                .output
+                .get(usize::from(vout))
+                .is_some_and(|o| o.script_pubkey.is_p2wsh())
+            {
+                return Ok(Some(OutPoint::new(txid, u32::from(vout))));
+            }
+        }
+        Ok(None)
+    }
+    /// Returns the confirmed transaction spending `outpoint`, if any.
+    pub fn confirmed_spend(&self, outpoint: OutPoint) -> Result<Option<Txid>> {
+        #[derive(Deserialize)]
+        struct Spend {
+            spent: bool,
+            txid: Option<Txid>,
+            status: Option<Status>,
+        }
+        let spend: Spend = self
+            .0
+            .json(&format!("/tx/{}/outspend/{}", outpoint.txid, outpoint.vout))?;
+        Ok(match (spend.spent, spend.txid, spend.status) {
+            (true, Some(txid), Some(status)) if status.confirmed => Some(txid),
+            _ => None,
+        })
+    }
 }
 #[derive(Deserialize)]
 struct Utxo {
@@ -246,12 +388,22 @@ pub fn discover(
     let mut branch = branch(mnemonic, network, &secp)?;
     let mut found = Vec::new();
     let mut seen = HashSet::new();
+    // Progress is rewritten in place, so it is only shown on a terminal.
+    let show_progress = std::io::stdout().is_terminal();
+    let mut shown = None;
     for index in start..end {
+        let percent = u64::from(index - start) * 100 / u64::from(count);
+        if show_progress && shown != Some(percent) {
+            print!("\rScanning progress: {percent}/100");
+            std::io::stdout().flush()?;
+            shown = Some(percent);
+        }
         let key = Key::new(&branch, index, &secp)?;
         for (n, script) in key.scripts().into_iter().enumerate() {
             let address = Address::from_script(&script, network)?;
             check_stop()?;
-            let utxos: Vec<Utxo> = backend.json(&format!("/address/{address}/utxo"))?;
+            let path = format!("/address/{address}/utxo");
+            let utxos: Vec<Utxo> = with_retry(&check_stop, || backend.json(&path))?;
             for utxo in utxos {
                 let outpoint = OutPoint::new(utxo.txid, utxo.vout);
                 ensure!(seen.insert(outpoint), "duplicate Esplora outpoint");
@@ -260,8 +412,8 @@ pub fn discover(
                     "too many matching outputs to safely process"
                 );
                 check_stop()?;
-                let raw =
-                    backend.bytes(backend.get(&format!("/tx/{}/raw", utxo.txid)), 4_000_000)?;
+                let path = format!("/tx/{}/raw", utxo.txid);
+                let raw = with_retry(&check_stop, || backend.bytes(backend.get(&path), 4_000_000))?;
                 let funding: Transaction = consensus::deserialize(&raw)?;
                 verify_prevout(&funding, &utxo, &script)?;
                 // A miner can pay a coinbase to any published address. It isn't a
@@ -280,6 +432,9 @@ pub fn discover(
                 });
             }
         }
+    }
+    if show_progress {
+        println!("\rScanning progress: 100/100");
     }
     branch.private_key.non_secure_erase();
     check_stop()?;
@@ -318,7 +473,7 @@ impl Scan {
     // or excessive estimate instead of allowing an unbounded automatic spend.
     pub fn fee_rate(&self) -> Result<u64> {
         let estimates: std::collections::BTreeMap<u16, f64> =
-            self.backend.json("/fee-estimates")?;
+            with_retry(|| Ok(()), || self.backend.json("/fee-estimates"))?;
         let rate = match estimates.get(&6) {
             Some(rate) => *rate,
             // An isolated regression chain commonly has no estimator history.
@@ -356,9 +511,13 @@ impl Scan {
         sign(&inputs, destination, fee_rate_sat_vb)
     }
     pub fn broadcast(&self, plan: &Plan, before_post: impl FnOnce() -> Result<()>) -> Result<Txid> {
-        self.backend.chain(self.network)?;
+        // Only these read-only checks are retried; the broadcast itself never is.
+        with_retry(|| Ok(()), || self.backend.chain(self.network))?;
         for input in &plan.tx.input {
-            self.backend.confirmed_unspent(input.previous_output)?;
+            with_retry(
+                || Ok(()),
+                || self.backend.confirmed_unspent(input.previous_output),
+            )?;
         }
         let expected = plan.tx.compute_txid();
         let request = self
@@ -526,6 +685,63 @@ mod tests {
             kind: "test",
             outpoint: OutPoint::new(Txid::from_byte_array([76; 32]), index),
         }
+    }
+
+    #[test]
+    fn temporary_esplora_failures_are_retried_with_backoff() {
+        let status = |code: u16, retry_after: Option<u64>| {
+            anyhow::Error::new(HttpStatus {
+                status: reqwest::StatusCode::from_u16(code).unwrap(),
+                retry_after: retry_after.map(Duration::from_secs),
+            })
+        };
+        // Rate limits and server errors back off; other statuses are permanent.
+        assert_eq!(
+            retry_delay(&status(429, None), 0),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            retry_delay(&status(503, None), 5),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(retry_delay(&status(400, None), 0), None);
+        assert_eq!(retry_delay(&status(404, None), 0), None);
+        assert_eq!(retry_delay(&anyhow!("bad data"), 0), None);
+        // The server's Retry-After is used, up to a limit, and retries run out.
+        assert_eq!(
+            retry_delay(&status(429, Some(7)), 0),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            retry_delay(&status(429, Some(9999)), 0),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(
+            retry_delay(&status(429, None), RETRY_DELAYS_SECS.len()),
+            None
+        );
+        // A status behind added context is still recognized.
+        assert!(retry_delay(&status(429, None).context("scan"), 0).is_some());
+
+        let calls = std::cell::Cell::new(0);
+        let result = with_retry(
+            || Ok(()),
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() < 3 {
+                    Err(status(429, Some(0)))
+                } else {
+                    Ok(calls.get())
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), 3);
+        // A stop request ends the wait instead of retrying.
+        let stopped = with_retry(
+            || Err(anyhow!("stopped")),
+            || Err::<(), _>(status(429, Some(60))),
+        );
+        assert_eq!(stopped.unwrap_err().to_string(), "stopped");
     }
 
     #[test]

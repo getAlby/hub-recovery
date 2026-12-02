@@ -23,6 +23,7 @@ use url::Url;
 
 mod balance;
 mod scb;
+mod seed_recovery;
 mod seed_scan;
 mod state;
 
@@ -54,8 +55,10 @@ struct Args {
     #[arg(short = 'b', long)]
     backup_file: Option<String>,
 
-    /// Scan and sweep eligible confirmed payouts to your Hub wallet without contacting peers.
-    #[arg(long, conflicts_with_all = ["backup_file", "peer_addresses"])]
+    /// Recover without a backup file: scan for eligible confirmed payouts and sweep
+    /// them to your Hub wallet. Channels that are still open are only closed
+    /// if you pass their peers with --peer-address.
+    #[arg(long, conflicts_with = "backup_file")]
     seed_only: bool,
 
     /// LDK network.
@@ -66,8 +69,10 @@ struct Args {
     #[arg(long, default_value = "https://electrs.getalbypro.com")]
     esplora_server: Url,
 
-    /// Address of a channel peer, used instead of the address in the backup
-    /// file (e.g. if the peer's address has changed). Can be repeated.
+    /// Address of a channel peer. With a backup file, it is used instead of
+    /// the address in the file (e.g. if the peer's address has changed).
+    /// Without a backup file, the peer is asked to force-close all channels
+    /// it has with your node. Can be repeated.
     #[arg(long = "peer-address", value_name = "NODE_ID@HOST:PORT")]
     peer_addresses: Vec<String>,
 
@@ -112,7 +117,16 @@ fn setup_logging(verbosity: u8, dir: &Path) -> Result<()> {
         .logger(Logger::builder().build("hyper", LevelFilter::Warn))
         .logger(Logger::builder().build("hyper_util", LevelFilter::Warn))
         .logger(Logger::builder().build("h2", LevelFilter::Warn))
-        .build(Root::builder().appender("logfile").build(level))
+        .appender(Appender::builder().build(
+            "closure_requests",
+            Box::new(seed_recovery::ClosureRequestWatch),
+        ))
+        .build(
+            Root::builder()
+                .appender("logfile")
+                .appender("closure_requests")
+                .build(level),
+        )
         .context("failed to create log configuration")?;
 
     log4rs::init_config(config).context("failed to initialize log4rs")?;
@@ -198,8 +212,10 @@ fn get_scb_path<P: AsRef<Path>>(dir: P, arg: Option<&str>) -> Result<Option<Path
             "Enter static channel backup filename (press enter to use default filename: \"{}\"):",
             p
         ),
-        None => "Enter your static channel backup filename, or press Enter if you have no backup:"
-            .to_string(),
+        None => {
+            "Enter your static channel backup filename, or press Enter if you have no backup file:"
+                .to_string()
+        }
     };
 
     loop {
@@ -208,11 +224,9 @@ fn get_scb_path<P: AsRef<Path>>(dir: P, arg: Option<&str>) -> Result<Option<Path
             if let Some(d) = detected_default {
                 break Ok(Some(dir.join(d)));
             } else {
-                println!("Without a backup, only payouts from eligible peer-closed channels (v2 keys) can be found. Confirmed economical payouts will be swept to your restored Hub wallet. This will not connect to peers or request closures. The configured Esplora server can link the scanned addresses.");
+                println!("No backup file: the tool can try to recover your funds with only your recovery phrase. This does not work for every channel.");
                 anyhow::ensure!(
-                    prompt(
-                        "Type SCAN to use only your recovery phrase, or press Enter to cancel:"
-                    )? == "SCAN",
+                    prompt("Type SCAN to continue, or press Enter to cancel:")? == "SCAN",
                     "phrase-only scan not authorized"
                 );
                 break Ok(None);
@@ -243,7 +257,7 @@ fn record(report: &mut File, event: Value) -> Result<()> {
 fn run(args: &Args, dir: &Path) -> Result<()> {
     // Reject unsafe transport before LDK or the scanner can contact it.
     seed_scan::validate_endpoint(&args.esplora_server)?;
-    let overrides = parse_peer_address_overrides(&args.peer_addresses)?;
+    let mut overrides = parse_peer_address_overrides(&args.peer_addresses)?;
     println!("Stop Alby Hub, and keep it stopped until recovery exits. Never share your recovery phrase with a peer.");
     let mnemonic = match &args.seed {
         Some(words) => Mnemonic::parse(words).map_err(|_| anyhow!("invalid recovery phrase"))?,
@@ -256,24 +270,24 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
     } else {
         get_scb_path(dir, args.backup_file.as_deref())?
     };
-    anyhow::ensure!(
-        path.is_some() || overrides.is_empty(),
-        "peer options require a static channel backup"
-    );
+    // Without a backup, the peers to contact can only come from the user.
+    if path.is_none() && overrides.is_empty() && !args.seed_only {
+        overrides = seed_recovery::prompt_peer_addresses()?;
+    }
     let backup = if let Some(path) = path {
         let scb = scb::load_scb_guess_type(path, &mnemonic)
             .context("failed to load static channel backup (not falling back to seed-only)")?;
         anyhow::ensure!(
             !scb.channels.is_empty() && !scb.monitors.is_empty(),
-            "backup contains no channels or no monitors"
+            "backup file contains no channels or no monitors"
         );
         if let Some(ref expected) = scb.node_id {
             anyhow::ensure!(
                 expected
                     .parse::<PublicKey>()
-                    .context("invalid node ID in backup")?
+                    .context("invalid node ID in backup file")?
                     == node_id,
-                "recovery phrase does not match backup node ID"
+                "recovery phrase does not match the node ID in the backup file"
             );
         }
         for peer in overrides.keys() {
@@ -281,11 +295,11 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
                 scb.channels
                     .iter()
                     .any(|c| c.peer_id.parse::<PublicKey>().ok() == Some(*peer)),
-                "override for peer {peer} is not in this backup; contact that peer directly"
+                "override for peer {peer} is not in this backup file; contact that peer directly"
             );
         }
-        println!("For channels missing from this backup, contact their peer or LSP directly. Ask for a latest-state force-close and its transaction ID; never share your recovery phrase.");
-        println!("Backup channels whose peers may irreversibly close them (on-chain fees apply):");
+        println!("For channels missing from this backup file, contact their peer or LSP directly. Ask for a latest-state force-close and its transaction ID; never share your recovery phrase.");
+        println!("Channels in the backup file whose peers may irreversibly close them (on-chain fees apply):");
         for ch in &scb.channels {
             println!("  channel {} — peer {}", ch.channel_id, ch.peer_id);
         }
@@ -317,35 +331,25 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
         let _ = tx.send(());
     })
     .context("installing Ctrl-C handler")?;
-    let mut backup_complete = false;
-    if let Some(scb) = backup {
-        match recover_backup(args, dir, &mnemonic, scb, overrides, &mut report, &rx) {
-            Ok(BackupOutcome::Complete) => backup_complete = true,
-            Ok(BackupOutcome::WaitingForOfflinePeer) => {}
-            Ok(BackupOutcome::Interrupted) => return Ok(()),
-            Err(e) => {
-                let _ = record(
-                    &mut report,
-                    json!({"event":"stage_failed", "stage":"backup"}),
-                );
-                return Err(e);
-            }
+    // The two recoveries are separate: a backup file is taken to hold all
+    // channels, so no phrase scan follows it. Run again without one to scan.
+    let Some(scb) = backup else {
+        return seed_recovery::run(args, dir, &mnemonic, &overrides, &mut report, &rx);
+    };
+    match recover_backup(args, dir, &mnemonic, scb, overrides, &mut report, &rx) {
+        Ok(BackupOutcome::Complete) => {
+            println!("Recovery completed successfully. If you had channels that are not in this backup file, run again in a new folder without a backup file.");
+            Ok(())
+        }
+        Ok(BackupOutcome::WaitingForOfflinePeer | BackupOutcome::Interrupted) => Ok(()),
+        Err(e) => {
+            let _ = record(
+                &mut report,
+                json!({"event":"stage_failed", "stage":"backup"}),
+            );
+            Err(e)
         }
     }
-    if let Err(e) = scan_and_sweep(args, &mnemonic, &mut report, &rx) {
-        if e.is::<Cancelled>() {
-            return Ok(());
-        }
-        let _ = record(
-            &mut report,
-            json!({"event":"stage_failed", "stage":"seed_scan"}),
-        );
-        return Err(e);
-    }
-    if backup_complete {
-        println!("Recovery completed successfully for monitored funds. Rerun in a fresh folder if more peer closures confirm later.");
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -425,7 +429,10 @@ fn recover_backup(
     let mut connected_peers = HashSet::new();
     let mut failed_peers = HashSet::new();
 
-    println!("Found {} channel(s) in backup.", scb.channels.len());
+    println!(
+        "Found {} channel(s) in the backup file.",
+        scb.channels.len()
+    );
 
     // NOTE: simply connecting to peers with channel monitors but an empty channel manager
     // will request channels to be force closed
@@ -509,7 +516,7 @@ fn recover_backup(
         .context("failed to save recovery state")?;
 
     if state.has_pending_channels() {
-        println!("Some backup peers were not reached. Contact them to request closure using their latest state.");
+        println!("Some peers in the backup file were not reached. Contact them to request closure using their latest state.");
     }
     println!("Waiting for channel recovery to complete. This may take a while...");
     println!("You can stop this program by pressing Ctrl-C.");
@@ -534,7 +541,7 @@ fn recover_backup(
             {
                 info!("no more pending funds, stopping the node");
                 outcome = BackupOutcome::Complete;
-                println!("Backup recovery finished: LDK reports no pending monitored funds. This does not account for channels missing from the backup.");
+                println!("Recovery from the backup file finished: LDK reports no pending monitored funds. This does not account for channels missing from the backup file.");
                 println!(
                     "Your on-chain wallet now holds {} spendable sats.",
                     node.list_balances().spendable_onchain_balance_sats
@@ -548,7 +555,7 @@ fn recover_backup(
                     node.status().current_best_block.height,
                     &failed_peers,
                 ) {
-                    println!("Backup recovery is incomplete: only channels awaiting an unreached peer's close remain. Stopping LDK before the phrase scan. For unresolved channels, contact the peer and rerun backup recovery in a fresh folder after closure.");
+                    println!("Recovery from the backup file is incomplete: only channels awaiting an unreached peer's close remain. For unresolved channels, contact the peer and run the recovery again in a fresh folder after closure.");
                     outcome = BackupOutcome::WaitingForOfflinePeer;
                     break;
                 }
@@ -616,117 +623,6 @@ fn check_stop(rx: &mpsc::Receiver<()>) -> Result<()> {
     } else {
         Err(anyhow::Error::msg(Cancelled))
     }
-}
-
-fn submit_sweep(
-    scan: &seed_scan::Scan,
-    dest: &bitcoin::Address,
-    rate: u64,
-    pass: u64,
-    report: &mut File,
-    rx: &mpsc::Receiver<()>,
-) -> Result<()> {
-    let plan = scan.sweep(dest, rate)?;
-    anyhow::ensure!(
-        plan.tx.output.len() == 1 && plan.tx.output[0].script_pubkey == dest.script_pubkey(),
-        "unexpected sweep destination"
-    );
-    let txid = plan.tx.compute_txid();
-    let net = plan.tx.output[0].value.to_sat();
-    println!(
-        "Sweep proposal: {} input(s), {} sats to {}, fee {} sats, txid {}.",
-        plan.tx.input.len(),
-        net,
-        dest,
-        plan.fee_sat,
-        txid
-    );
-    record(
-        report,
-        json!({"event":"sweep_proposed", "pass":pass, "txid":txid.to_string(), "destination":dest.to_string(), "fee_rate_sat_vb":rate, "net_sat":net, "fee_sat":plan.fee_sat, "inputs":plan.tx.input.iter().map(|i|i.previous_output.to_string()).collect::<Vec<_>>()}),
-    )?;
-    check_stop(rx)?;
-    let sent = scan.broadcast(&plan, || {
-        check_stop(rx)?;
-        // Preserve the intended txid even if the server accepts the transaction but its reply is lost.
-        record(
-            report,
-            json!({"event":"broadcast_attempt", "txid":txid.to_string()}),
-        )?;
-        check_stop(rx)
-    })?;
-    anyhow::ensure!(
-        sent == txid,
-        "Esplora returned a different transaction ID; verify broadcast manually"
-    );
-    record(
-        report,
-        json!({"event":"broadcast_submitted", "txid":sent.to_string()}),
-    )?;
-    println!("Submitted {sent}. Verify confirmation in your destination wallet.");
-    Ok(())
-}
-
-/// Scan only after the SCB node has stopped, never alongside its monitor sweeper.
-fn scan_and_sweep(
-    args: &Args,
-    mnemonic: &Mnemonic,
-    report: &mut File,
-    rx: &mpsc::Receiver<()>,
-) -> Result<()> {
-    println!("Seed scan cannot find open channels or make unknown peers close. Ask each missing peer or LSP to force-close using their latest state, then scan again after confirmation.");
-    println!("The configured Esplora server can associate all queried addresses with this recovery. Prefer your own server.");
-    check_stop(rx)?;
-    let pass = 1;
-    let count = u32::from(ldk_node::lightning::sign::STATIC_PAYMENT_KEY_COUNT);
-    println!("Scanning all {count} key indices. Eligible confirmed payouts will be swept to the on-chain wallet restored by this phrase.");
-    record(
-        report,
-        json!({"event":"scan_started", "pass":pass, "start":0, "count":count}),
-    )?;
-    let scan = seed_scan::discover(
-        mnemonic,
-        args.ldk_network,
-        &args.esplora_server,
-        0,
-        count,
-        || check_stop(rx),
-    );
-    check_stop(rx)?;
-    let scan = scan?;
-    for output in scan.outputs() {
-        println!(
-            "  {}: {} sats, index {}, {}, {}",
-            output.outpoint,
-            output.value_sat,
-            output.index,
-            output.kind,
-            if output.confirmed {
-                "confirmed"
-            } else {
-                "unconfirmed"
-            }
-        );
-        record(
-            report,
-            json!({"event":"seed_output", "pass":pass, "outpoint":output.outpoint.to_string(), "value_sat":output.value_sat, "index":output.index, "kind":output.kind, "confirmed":output.confirmed}),
-        )?;
-    }
-    println!(
-        "{} matching unspent output(s) in this range. This is not a count of lost channels.",
-        scan.outputs().len()
-    );
-    record(
-        report,
-        json!({"event":"scan_finished", "pass":pass, "matching_outputs":scan.outputs().len()}),
-    )?;
-    if scan.outputs().iter().any(|o| o.confirmed) {
-        check_stop(rx)?;
-        let destination = seed_scan::hub_receive_address(mnemonic, args.ldk_network)?;
-        let rate = scan.fee_rate()?;
-        submit_sweep(&scan, &destination, rate, pass, report, rx)?;
-    }
-    Ok(())
 }
 
 /// Returns the data left behind by a previous run in `dir`, if any.

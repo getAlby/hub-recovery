@@ -146,7 +146,7 @@ def fixture(case):
         code,text,d=run_tool('backup',backup,mining=True)
         rows=report(d)
         assert any(e['event']=='backup_finished' and e['no_pending_monitored_funds'] for e in rows)
-        assert any(e['event']=='scan_finished' for e in rows)
+        assert not any(e['event'].startswith('scan_') for e in rows)  # No phrase scan after a backup file.
         mine(2)
         log=(d/'hub-recovery.log').read_text()
         assert 'Sending bogus ChannelReestablish' in log

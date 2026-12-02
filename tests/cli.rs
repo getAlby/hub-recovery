@@ -68,6 +68,36 @@ fn missing_backup_requires_separate_phrase_scan_consent() {
     assert!(report.contains("scan_started") && !report.contains("peer_contact"));
     assert!(!folder.0.join("ldk_data").exists());
 }
+#[test]
+fn missing_backup_prompts_for_peers_and_scans_without_them() {
+    let folder = Folder::new();
+    let args = ["--esplora-server", "http://127.0.0.1:0"];
+    // An invalid peer line is asked again; the empty line then starts the scan without peers.
+    let result = folder.input(&args, b"\nSCAN\n127.0.0.1:9735\n\n");
+    assert!(!result.status.success()); // Deliberately unavailable loopback endpoint.
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("<node_id>@<host>:<port>") && stdout.contains("Try again"));
+    let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
+    assert!(report.contains("scan_started") && !report.contains("peer_contact"));
+    assert!(!folder.0.join("ldk_data").exists());
+}
+#[test]
+fn seed_only_with_peers_starts_peer_closures_before_scanning() {
+    let folder = Folder::new();
+    let result = folder.run(&[
+        "--seed-only",
+        "--esplora-server",
+        "http://127.0.0.1:0",
+        "--peer-address",
+        &format!("{NODE}@127.0.0.1:1"),
+    ]);
+    // The node cannot start without Esplora, so no peer is contacted and nothing is scanned.
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("failed to start LDK node"));
+    let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
+    assert!(report.contains("\"stage\":\"peer_closures\""));
+    assert!(!report.contains("peer_contact") && !report.contains("scan_started"));
+}
 #[cfg(unix)]
 #[test]
 fn broken_default_backup_is_not_an_absent_backup() {
@@ -115,11 +145,7 @@ fn invalid_backup_no_fallback_and_seed_only_rejects_peer_flags() {
         assert!(!folder.run(&["--seed-only", flag]).status.success());
     }
     assert!(!folder
-        .run(&[
-            "--seed-only",
-            "--peer-address",
-            &format!("{NODE}@127.0.0.1:9735")
-        ])
+        .run(&["--seed-only", "--peer-address", "127.0.0.1:9735"])
         .status
         .success());
     assert!(!folder
@@ -204,9 +230,10 @@ fn failed_seed_scan_queries_only_esplora_and_preserves_partial_report() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     // Fail partway through discovery: this must yield an error, not an empty successful scan.
+    // A rate limit is retried first; the permanent error after it is not.
     let server = thread::spawn(move || {
         let mut paths = Vec::new();
-        for (i, conn) in listener.incoming().take(4).enumerate() {
+        for (i, conn) in listener.incoming().take(5).enumerate() {
             let mut conn = conn.unwrap();
             let mut request = String::new();
             BufReader::new(&conn).read_line(&mut request).unwrap();
@@ -215,7 +242,11 @@ fn failed_seed_scan_queries_only_esplora_and_preserves_partial_report() {
             } else {
                 "[]"
             };
-            let status = if i == 3 { "503 Unavailable" } else { "200 OK" };
+            let status = match i {
+                3 => "429 Too Many Requests\r\nRetry-After: 0",
+                4 => "400 Bad Request",
+                _ => "200 OK",
+            };
             write!(
                 conn,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -229,9 +260,12 @@ fn failed_seed_scan_queries_only_esplora_and_preserves_partial_report() {
     let folder = Folder::new();
     let result = folder.run(&["--seed-only", "--esplora-server", &endpoint]);
     assert!(!result.status.success());
-    assert!(String::from_utf8(result.stderr).unwrap().contains("503"));
+    assert!(String::from_utf8(result.stderr).unwrap().contains("400"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Retrying in 0 seconds"));
     let paths = server.join().unwrap();
     assert!(paths[0].starts_with("GET /block-height/0 "));
+    // The rate-limited request is sent again unchanged.
+    assert_eq!(paths[3], paths[4]);
     assert!(paths[1..]
         .iter()
         .all(|path| path.starts_with("GET /address/") && path.contains("/utxo ")));
