@@ -1,6 +1,6 @@
 # Alby Hub Recovery
 
-This is a simple tool to recover funds from channels in a static channel backup file. It reconnects to your channel peers, asks them to force-close all channels, and sweeps your funds back to your on-chain wallet.
+This is a simple tool to recover funds from channels in a static channel backup file. It reconnects to your channel peers, asks them to force-close all channels, and sweeps your funds back to your on-chain wallet. If you have no backup file, or channels are missing from it, it can also scan for payouts from [eligible channels](#recovery-without-a-backup-file) using only your recovery phrase.
 
 [Learn more about Alby Hub backups](https://guides.getalby.com/user-guide/alby-hub/backups-and-recover).
 
@@ -110,7 +110,7 @@ If VSS is not enabled or you’re using a self-hosted/free Hub, follow these ste
 ### Additional Notes
 
 - The tool stores its data (`ldk_data`, `hub-recovery.state`) next to the tool, and its log file (`hub-recovery.log`) in the folder you run it from. Keep the folder after the recovery until you have verified that the funds are fully recovered.
-- If the tool immediately exits with "Recovery completed successfully" without recovering anything, wait 5 minutes and try again in a **new folder** (see [Running the recovery again](#running-the-recovery-again)).
+- If the recovery from a backup file immediately reports no pending monitored funds without recovering anything, wait 5 minutes and try again in a **new folder** (see [Running the recovery again](#running-the-recovery-again)).
 - Your share of a channel is unknown until your channel peer has closed the channel on-chain and the closing transaction has confirmed, because the backup only contains the channel state at the time it was made. Until then, the tool lists the channel under "Channels being closed" with its size and shows "unknown amount" as pending. The real amount then appears under "Pending sweep".
 - As soon as the sweep transaction is broadcast, the swept funds are included in "Spendable" and listed under "Sweeping" (unconfirmed) and then "Swept" until the sweep transaction has 6 confirmations. The tool then exits.
 - The recovery process may take anywhere from a few hours to up to two weeks, depending on network conditions and the number of open channels.
@@ -155,6 +155,29 @@ Alternatively, specify the backup file path with the `-b` option:
 ```
 
 
+## Recovery without a backup file
+
+For Alby Hub’s LDK channels opened or spliced with v2 keys (verified in v1.21.2), the recovery phrase can find funds **after the peer force-closes**. It cannot list or reopen channels.
+
+This is a separate recovery from the recovery with a backup file: when you provide a backup file, the tool only recovers the channels in it. If you had channels that are not in your backup file, run the tool again without a backup file, in a **new, empty folder**.
+
+With no backup file, the tool asks whether to continue using only the phrase. Pass `--seed-only` to skip this question in a non-interactive run. Confirmed payouts are swept back to your Hub wallet. Use a trusted Esplora server: it can link the addresses being scanned.
+
+### Closing channels that are still open
+
+The recovery phrase does not tell the tool who your channel peers were. **To close channels that are still open without a backup file, you must provide the address of each peer yourself.** Without them, the tool only finds payouts of channels that are already closed.
+
+- In an interactive run, the tool asks for the peer addresses after you type `SCAN`. Enter one per line as `<node_id>@<host>:<port>`, then press Enter on an empty line.
+- In a non-interactive run, pass each peer with `--peer-address`:
+
+  ```bash
+  ./hub-recovery-linux-x86_64 --seed-only --peer-address <node_id>@<host>:<port>
+  ```
+
+To find a peer's address, look up nodes you remember on a Lightning explorer such as <https://amboss.space>. The LSPs that Alby Hub suggests are listed in <https://getalby.com/api/internal/channel_suggestions>.
+
+The tool connects to each peer and asks it to force-close every channel it has with your node. This cannot be undone, and on-chain fees apply. The tool then waits until the closes are confirmed, scans for the payouts, sweeps them to your on-chain wallet and waits for the sweep to confirm. If a channel was closed but its closing transaction is not confirmed yet, the tool first sweeps the payouts that are ready, then waits for the others to become spendable and sweeps them too. If you stop it before that, or a peer was offline, run it again later in a **new, empty folder** (see [Running the recovery again](#running-the-recovery-again)). If you cannot find a peer's address, ask the peer to force-close the channel.
+
 ## While Running the Tool
 
 The tool will prompt for your seed phrase. Avoid entering the seed phrase as a command line argument to prevent it from being stored in shell history.
@@ -178,7 +201,7 @@ If you stopped the tool, it crashed, your computer restarted, or you were asked 
 
 Keep the previous folder: its files (especially `hub-recovery.log`) can help if you need to contact support. Funds that were already recovered by a previous run are in your on-chain wallet and will show up in the new run too.
 
-The tool refuses to start in a folder that contains `ldk_data` or `hub-recovery.state` from a previous run. It never changes or deletes those files.
+The tool refuses to start in a folder that contains `ldk_data`, `hub-recovery.state`, or `hub-recovery-report.jsonl` from a previous run. It never changes or deletes those files.
 
 ## If a peer's address has changed
 
