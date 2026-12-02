@@ -1,6 +1,6 @@
 # Alby Hub Recovery
 
-Use your static channel backup first. With your permission, this tool reconnects to the peers listed in the backup so that they can close the monitored channels using their latest state. An optional [seed scan](#seed-scan-for-missing-channels) looks for eligible outputs from peer closures that the backup does not cover.
+This is a simple tool to recover funds from channels in a static channel backup file. It reconnects to your channel peers, asks them to force-close all channels, and sweeps your funds back to your on-chain wallet. If your backup is missing or incomplete, it can also scan for payouts from [eligible channels](#recovery-without-a-complete-backup) using your recovery phrase.
 
 [Learn more about Alby Hub backups](https://guides.getalby.com/user-guide/alby-hub/backups-and-recover).
 
@@ -32,7 +32,7 @@ If VSS is not enabled or you’re using a self-hosted/free Hub, follow these ste
 
    **Important:** Most users should choose option A. Option B is for advanced users without an Alby Account.
 
-4. Stop your Alby Hub and keep it stopped. Launch the tool, check the listed channels and peers, then type `FORCE CLOSE` only if you intend to close them irreversibly and pay the on-chain fees. A peer may also choose to close another channel associated with the same node ID. Press Enter to cancel. `--confirm-force-close` is the equivalent explicit approval for unattended SCB runs.
+4. Make sure your Alby Hub is **not running**, then launch the tool. Review the peers before confirming the force-close request: a peer may close other channels with the same node ID. For unattended backup recovery, `--confirm-force-close` skips this prompt.
 
 5. Once the recovery process starts, the application will periodically display the wallet balance. Keep it running until it finishes. If you have to stop it (with `Ctrl+C`), see [Running the recovery again](#running-the-recovery-again) before starting it again.
 
@@ -155,27 +155,13 @@ Alternatively, specify the backup file path with the `-b` option:
 ```
 
 
-## Seed scan for missing channels
+## Recovery without a complete backup
 
-**First resolve the channels you can recover from a backup.** For a partial backup, add `--scan-seed` to the normal recovery invocation. The scanner starts only after the monitor-based recovery finishes and its node stops. If the backup cannot be opened, the tool stops; it does not silently switch modes. If no usable backup exists, use `--seed-only`. This mode never starts a Lightning node and cannot close a channel.
+For Alby Hub’s LDK channels opened or spliced with v2 keys (verified in v1.21.2), the recovery phrase can find funds **after the peer force-closes**. It cannot list or reopen channels. If a channel is still open and isn’t in your backup, ask its peer to force-close it.
 
-1. Identify missing peers from your own records, channel-opening invoices, or your LSP. Ask each operator privately: “My node ID is `<public node ID>`. I've lost my channel state. Please force-close our channel using **your latest commitment** and send me the closing transaction ID.” The tool prints your public node ID. Never send anyone your recovery phrase. `--peer-address` only overrides the address of a peer already listed in a backup. Reconnection alone does not guarantee closure of a missing channel.
-2. In a fresh recovery folder, run `./hub-recovery --seed-only`. The default is **discovery only**: no signing, spending, or broadcast. For scans, use a trusted Esplora endpoint (preferably your own) with `--esplora-server`; it sees all queried addresses and can link them. Select the corresponding network with `-n`.
-3. If a peer has not closed yet, or a close is not confirmed, use `--scan-interval 600` to repeat the scan in the **same running process**, or start a new run later in a **fresh folder**. `Ctrl+C` requests a stop; do not restart until the current process has exited. A scan is a snapshot, not evidence that no other funds exist. Indices 0 through 999 are scanned by default; `--scan-start` and `--scan-count` narrow that range at the cost of potentially missing an output.
-4. To spend confirmed matches, use `--sweep-to` with a receiving address **you control**, on the correct network, and set `--fee-rate` in sat/vB. Compare the destination, amount after fees, fee, and transaction ID. In a terminal, type the **full proposed txid** to authorize that exact transaction; press Enter to decline. For unattended use, first review the proposal without approval, then use a **new folder** and pass `--approve-sweep <reviewed-txid>` with the same options. A changed transaction isn't authorized. The ordinary backup sweeper remains independent and uses the Hub wallet automatically.
-
-```bash
-# Backup covers some but not all channels
-./hub-recovery -b channel-backup.json --scan-seed
-# No backup: read-only discovery, repeat every ten minutes
-./hub-recovery --seed-only --scan-interval 600
-# In a fresh folder: review a sweep; this example specifies 2 sat/vB, not a fee recommendation
-./hub-recovery --seed-only --sweep-to YOUR_RECEIVING_ADDRESS --fee-rate 2
-```
-
-**Compatibility:** This fallback targets Alby Hub's embedded **LDK** backend, only for channels created or spliced with LDK's v2 remote-key derivation enabled. [Alby Hub v1.21.2](https://github.com/getAlby/hub/releases/tag/v1.21.2) is the earliest published build verified: its Linux x86_64 native binding enables that setting (binding SHA-256 `ce7564fdcae1214d28ba14c473b770fda5e4eb630a7d77afa9e0091d1947d985`). v1.21.1 is a source tag, not a published GitHub release. Merely upgrading an older channel does not retrofit its keys. This is not a general seed-based recovery tool for other backends, our own commitment transactions, HTLCs, penalties, funding outputs, or already-spent outputs. It cannot infer your channel inventory or prove recovery of your entire balance.
-
-**Report:** `hub-recovery-report.jsonl` in the recovery directory records the public node ID, backup channels and peer connection outcomes, scan ranges and matching outpoints, sweep proposals and broadcast attempts/submissions. It contains sensitive wallet metadata; keep it private. Peer connection is not proof of closure. Submission is not confirmation: check the transaction in your wallet or a trusted explorer. If a broadcast returns an error, check the proposed txid before retrying.
+- `--seed-only` scans without a backup. `--scan-seed` adds a scan to backup recovery. Both use `--esplora-server`; use a trusted server because it can link the addresses you scan.
+- `--scan-interval <seconds>` repeats the scan. `--scan-start` and `--scan-count` restrict the key range; by default the tool checks all 1,000 indices.
+- Scanning alone does not move funds. Use `--sweep-to <your-address> --fee-rate <sat/vB>` to review a sweep. Confirm the displayed transaction ID to broadcast it, or pass `--approve-sweep <reviewed-txid>` for unattended use.
 
 ## While Running the Tool
 
