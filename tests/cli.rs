@@ -32,6 +32,19 @@ impl Folder {
             .output()
             .unwrap()
     }
+    fn input(&self, args: &[&str], input: &[u8]) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hub-recovery"))
+            .current_dir(&self.0)
+            .args(["--use-workdir", "-s", WORDS])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    }
     fn backup(&self) {
         fs::write(self.0.join("scb"), serde_json::json!({"node_id":NODE,"channels":[{"channel_id":"test-channel","peer_id":NODE,"funding_tx_id":"test-funding","peer_socket_address":"127.0.0.1:1"}],"monitors":[{"key":"test","value":"00"}]}).to_string()).unwrap();
     }
@@ -42,6 +55,37 @@ impl Drop for Folder {
     }
 }
 
+#[test]
+fn missing_backup_requires_separate_phrase_scan_consent() {
+    let folder = Folder::new();
+    let args = [
+        "--scan-count",
+        "1",
+        "--esplora-server",
+        "http://127.0.0.1:0",
+    ];
+    for input in [b"\n\n".as_slice(), b"\nFORCE CLOSE\n"] {
+        let result = folder.input(&args, input);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("phrase-only scan not authorized"));
+        assert!(!folder.0.join("hub-recovery-report.jsonl").exists());
+    }
+    let result = folder.input(&args, b"\nSCAN\n");
+    assert!(!result.status.success()); // Deliberately unavailable loopback endpoint.
+    let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
+    assert!(report.contains("scan_started") && !report.contains("peer_contact"));
+    assert!(!folder.0.join("ldk_data").exists());
+}
+#[cfg(unix)]
+#[test]
+fn broken_default_backup_is_not_an_absent_backup() {
+    let folder = Folder::new();
+    std::os::unix::fs::symlink("missing", folder.0.join("channel-backup.json")).unwrap();
+    let result = folder.input(&[], b"\nSCAN\n");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("not falling back"));
+    assert!(!folder.0.join("hub-recovery-report.jsonl").exists());
+}
 #[test]
 fn confirmation_precedes_node_and_report_creation() {
     let folder = Folder::new();

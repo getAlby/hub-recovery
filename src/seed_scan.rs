@@ -183,7 +183,6 @@ fn verify_prevout(tx: &Transaction, utxo: &Utxo, script: &ScriptBuf) -> Result<(
         tx.compute_txid() == utxo.txid,
         "Esplora returned wrong funding transaction"
     );
-    ensure!(!tx.is_coinbase(), "coinbase output is not a channel payout");
     let out = tx
         .output
         .get(utxo.vout as usize)
@@ -228,7 +227,13 @@ pub fn discover(
                 );
                 let raw =
                     backend.bytes(backend.get(&format!("/tx/{}/raw", utxo.txid)), 4_000_000)?;
-                verify_prevout(&consensus::deserialize(&raw)?, &utxo, &script)?;
+                let funding: Transaction = consensus::deserialize(&raw)?;
+                verify_prevout(&funding, &utxo, &script)?;
+                // A miner can pay a coinbase to any published address. It isn't a
+                // channel payout and must not prevent recovery of unrelated payouts.
+                if funding.is_coinbase() {
+                    continue;
+                }
                 found.push(Found {
                     outpoint,
                     index,
@@ -261,7 +266,11 @@ impl Scan {
                 .is_valid_for_network(self.network),
             "wrong destination network"
         );
-        let inputs: Vec<_> = self.found.iter().filter(|f| f.confirmed).collect();
+        let inputs = economic_inputs(&self.found, fee_rate_sat_vb)?;
+        let skipped = self.found.iter().filter(|f| f.confirmed).count() - inputs.len();
+        if skipped > 0 {
+            eprintln!("Leaving {skipped} confirmed output(s) unspent: their value does not cover the estimated input fee at {fee_rate_sat_vb} sat/vB.");
+        }
         for f in &inputs {
             self.backend.confirmed_unspent(f.outpoint)?;
         }
@@ -288,7 +297,64 @@ impl Scan {
         Ok(expected)
     }
 }
+// A valid address checksum/network is not sufficient: P2A and future witness
+// programs aren't private wallet destinations, and a Taproot key must lift to a point.
+pub fn validate_sweep_destination(destination: &Address) -> Result<()> {
+    use bitcoin::AddressType::*;
+    match destination.address_type() {
+        Some(P2pkh | P2sh | P2wpkh | P2wsh) => Ok(()),
+        Some(P2tr) => {
+            let witness = destination.witness_program().context("missing Taproot program")?;
+            bitcoin::secp256k1::XOnlyPublicKey::from_slice(witness.program().as_bytes())
+                .context("unspendable Taproot sweep destination")?;
+            Ok(())
+        }
+        _ => anyhow::bail!("sweep destination must be a supported wallet address, not an anchor or unknown witness program"),
+    }
+}
+// Use the very same conservative witness sizes for coin selection and proposal fees.
+fn estimated_input(f: &Found) -> TxIn {
+    // BIP68 relative height of 1 for the keyed anchor script. Reserve maximum
+    // signature size before signing, so DER length cannot underpay the fee.
+    let mut witness = Witness::new();
+    witness.push([0u8; 73]);
+    if f.anchor {
+        witness.push(f.key.redeem.as_bytes());
+    } else {
+        witness.push(f.key.public.to_bytes());
+    }
+    TxIn {
+        previous_output: f.outpoint,
+        sequence: if f.anchor {
+            Sequence::from_height(1)
+        } else {
+            Sequence::ENABLE_RBF_NO_LOCKTIME
+        },
+        script_sig: ScriptBuf::new(),
+        witness,
+    }
+}
+fn economic_inputs(found: &[Found], rate: u64) -> Result<Vec<&Found>> {
+    ensure!(rate > 0, "zero fee rate");
+    let mut inputs = Vec::new();
+    for f in found.iter().filter(|f| f.confirmed) {
+        let marginal_fee = estimated_input(f)
+            .segwit_weight()
+            .to_vbytes_ceil()
+            .checked_mul(rate)
+            .context("fee overflow")?;
+        if f.value_sat > marginal_fee {
+            inputs.push(f);
+        }
+    }
+    ensure!(
+        !inputs.is_empty(),
+        "no economical confirmed payout outputs at this fee rate"
+    );
+    Ok(inputs)
+}
 fn sign(inputs: &[&Found], destination: &Address, rate: u64) -> Result<Plan> {
+    validate_sweep_destination(destination)?;
     ensure!(!inputs.is_empty(), "no confirmed payout outputs");
     ensure!(rate > 0, "zero fee rate");
     let total = inputs.iter().try_fold(0u64, |sum, f| {
@@ -301,30 +367,7 @@ fn sign(inputs: &[&Found], destination: &Address, rate: u64) -> Result<Plan> {
     let mut tx = Transaction {
         version: transaction::Version::TWO,
         lock_time: absolute::LockTime::ZERO,
-        input: inputs
-            .iter()
-            .map(|f| {
-                // BIP68 relative height of 1 for the keyed anchor script. Reserve maximum
-                // signature size before signing, so DER length cannot underpay the fee.
-                let mut witness = Witness::new();
-                witness.push([0u8; 73]);
-                if f.anchor {
-                    witness.push(f.key.redeem.as_bytes());
-                } else {
-                    witness.push(f.key.public.to_bytes());
-                }
-                TxIn {
-                    previous_output: f.outpoint,
-                    sequence: if f.anchor {
-                        Sequence::from_height(1)
-                    } else {
-                        Sequence::ENABLE_RBF_NO_LOCKTIME
-                    },
-                    script_sig: ScriptBuf::new(),
-                    witness,
-                }
-            })
-            .collect(),
+        input: inputs.iter().map(|f| estimated_input(f)).collect(),
         output: vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: destination.script_pubkey(),
@@ -416,6 +459,48 @@ mod tests {
     }
 
     #[test]
+    fn only_supported_wallet_destinations_can_be_signed() {
+        use bitcoin::{WitnessProgram, WitnessVersion};
+        let input = sampled(1, false, 50_000);
+        let program = |v, bytes: &[u8]| {
+            Address::from_witness_program(WitnessProgram::new(v, bytes).unwrap(), Network::Regtest)
+        };
+        let p2a = "bcrt1pfeesnyr2tx"
+            .parse::<Address<_>>()
+            .unwrap()
+            .require_network(Network::Regtest)
+            .unwrap();
+        for dest in [
+            p2a,
+            program(WitnessVersion::V2, &[1; 32]),
+            program(WitnessVersion::V1, &[0xff; 32]),
+        ] {
+            assert!(sign(&[&input], &dest, 1).is_err());
+        }
+        let (key, _) = input.key.public.0.x_only_public_key();
+        let dest = program(WitnessVersion::V1, &key.serialize());
+        assert_eq!(
+            sign(&[&input], &dest, 1).unwrap().tx.output[0].script_pubkey,
+            dest.script_pubkey()
+        );
+    }
+
+    #[test]
+    fn dust_inputs_do_not_consume_other_payouts() {
+        let found = [sampled(1, false, 5_000), sampled(2, true, 330)];
+        let dest = Address::from_script(&found[0].key.scripts()[0], Network::Regtest).unwrap();
+        let both = sign(&[&found[0], &found[1]], &dest, 10).unwrap();
+        let selected = economic_inputs(&found, 10).unwrap();
+        let plan = sign(&selected, &dest, 10).unwrap();
+        assert_eq!(plan.tx.input.len(), 1);
+        assert_eq!(plan.tx.input[0].previous_output, found[0].outpoint);
+        assert!(plan.tx.output[0].value > both.tx.output[0].value);
+        assert_eq!(economic_inputs(&found, 1).unwrap().len(), 2);
+        assert!(economic_inputs(&found[1..], 10).is_err());
+        assert!(economic_inputs(&found, u64::MAX).is_err());
+    }
+
+    #[test]
     fn mixed_sweep_has_valid_signatures_and_witnesses() {
         let a = sampled(1, false, 20_000);
         let b = sampled(2, true, 30_000);
@@ -500,12 +585,26 @@ mod tests {
                 .into_bytes(),
         )];
         for (i, address) in addresses.iter().enumerate() {
-            let json = serde_json::json!([{"txid":id,"vout":i,"value":a.value_sat,"status":{"confirmed":i==0}}]);
+            let mut rows = vec![
+                serde_json::json!({"txid":id,"vout":i,"value":a.value_sat,"status":{"confirmed":i==0}}),
+            ];
+            let mut coinbase = tx.clone();
+            coinbase.input[0].previous_output = OutPoint::null();
+            if i == 0 {
+                rows.push(serde_json::json!({"txid":coinbase.compute_txid(),"vout":i,"value":a.value_sat,"status":{"confirmed":true}}));
+            }
+            let json = serde_json::Value::Array(rows);
             responses.push((
                 format!("/address/{address}/utxo"),
                 json.to_string().into_bytes(),
             ));
             responses.push((format!("/tx/{id}/raw"), consensus::serialize(&tx)));
+            if i == 0 {
+                responses.push((
+                    format!("/tx/{}/raw", coinbase.compute_txid()),
+                    consensus::serialize(&coinbase),
+                ));
+            }
         }
         responses.push((
             format!("/tx/{id}/status"),
