@@ -19,6 +19,8 @@ type HmacSha512 = Hmac<Sha512>;
 
 #[derive(Deserialize, Debug)]
 pub struct StaticChannelBackup {
+    #[serde(default)]
+    pub node_id: Option<String>,
     pub channels: Vec<ChannelBackup>,
     pub monitors: Vec<EncodedChannelMonitorBackup>,
 }
@@ -100,6 +102,19 @@ fn master_key(mnemonic: &Mnemonic) -> Xpriv {
     }
 }
 
+/// Same two master-key steps and hardened node-secret child as ldk-node's builder
+/// and LDK KeysManager. No node is started and no ephemeral signer is created.
+pub fn recovery_node_id(mnemonic: &Mnemonic) -> Result<secp256k1::PublicKey> {
+    let secp = Secp256k1::new();
+    let wallet = Xpriv::new_master(NetworkKind::Main, &mnemonic.to_seed(""))?;
+    let lightning = Xpriv::new_master(NetworkKind::Main, &wallet.private_key.secret_bytes())?;
+    let node_key = lightning.derive_priv(&secp, &[ChildNumber::from_hardened_idx(0)?])?;
+    Ok(secp256k1::PublicKey::from_secret_key(
+        &secp,
+        &node_key.private_key,
+    ))
+}
+
 fn derive_scb_key(mnemonic: &Mnemonic) -> Key<Aes256Gcm> {
     let mut buf: Vec<AlignedType> = Vec::with_capacity(Secp256k1::preallocate_size());
     buf.resize(Secp256k1::preallocate_size(), AlignedType::zeroed());
@@ -144,6 +159,7 @@ fn decrypt_scb_str(xs: &str, mnemonic: &Mnemonic) -> Result<String> {
     let nonce = hex::decode(parts[0]).context("failed to decode nonce")?;
     let ciphertext = hex::decode(parts[1]).context("failed to decode encrypted data")?;
 
+    anyhow::ensure!(nonce.len() == 12, "invalid encrypted backup nonce length");
     let plaintext = decrypt_scb(&nonce, &ciphertext, mnemonic)?;
 
     Ok(String::from_utf8(plaintext)?)
@@ -159,6 +175,11 @@ mod tests {
         let mnemonic = "limit reward expect search tissue call visa fit thank cream brave jump";
         let mnemonic = Mnemonic::parse(mnemonic).unwrap();
 
+        assert_eq!(
+            recovery_node_id(&mnemonic).unwrap().to_string(),
+            "037e702144c4fa485d42f0f69864e943605823763866cf4bf619d2d2cf2eda420b"
+        );
+        assert!(decrypt_scb_str("00-12", &mnemonic).is_err());
         let plaintext = decrypt_scb_str(xs, &mnemonic).unwrap();
 
         assert_eq!(plaintext, "{\"node_id\":\"037e702144c4fa485d42f0f69864e943605823763866cf4bf619d2d2cf2eda420b\",\"channels\":[],\"monitors\":[]}\n");

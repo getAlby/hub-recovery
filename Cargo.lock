@@ -1008,10 +1008,12 @@ dependencies = [
  "ldk-node",
  "log",
  "log4rs",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "url",
+ "zeroize",
 ]
 
 [[package]]

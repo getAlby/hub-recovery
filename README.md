@@ -1,6 +1,6 @@
 # Alby Hub Recovery
 
-This is a simple tool to recover funds from channels in a static channel backup file. It reconnects to your channel peers, asks them to force-close all channels, and sweeps your funds back to your on-chain wallet.
+Use your static channel backup first. With your permission, this tool reconnects to the peers listed in the backup so that they can close the monitored channels using their latest state. An optional [seed scan](#seed-scan-for-missing-channels) looks for eligible outputs from peer closures that the backup does not cover.
 
 [Learn more about Alby Hub backups](https://guides.getalby.com/user-guide/alby-hub/backups-and-recover).
 
@@ -32,7 +32,7 @@ If VSS is not enabled or you’re using a self-hosted/free Hub, follow these ste
 
    **Important:** Most users should choose option A. Option B is for advanced users without an Alby Account.
 
-4. Make sure your Alby Hub is **not running**, then launch the tool from the new folder and follow the on-screen instructions.
+4. Stop your Alby Hub and keep it stopped. Launch the tool, check the listed channels and peers, then type `FORCE CLOSE` only if you intend to close them irreversibly and pay the on-chain fees. A peer may also choose to close another channel associated with the same node ID. Press Enter to cancel. `--confirm-force-close` is the equivalent explicit approval for unattended SCB runs.
 
 5. Once the recovery process starts, the application will periodically display the wallet balance. Keep it running until it finishes. If you have to stop it (with `Ctrl+C`), see [Running the recovery again](#running-the-recovery-again) before starting it again.
 
@@ -110,7 +110,7 @@ If VSS is not enabled or you’re using a self-hosted/free Hub, follow these ste
 ### Additional Notes
 
 - The tool stores its data (`ldk_data`, `hub-recovery.state`) next to the tool, and its log file (`hub-recovery.log`) in the folder you run it from. Keep the folder after the recovery until you have verified that the funds are fully recovered.
-- If the tool immediately exits with "Recovery completed successfully" without recovering anything, wait 5 minutes and try again in a **new folder** (see [Running the recovery again](#running-the-recovery-again)).
+- If the backup workflow immediately reports no pending monitored funds without recovering anything, wait 5 minutes and try again in a **new folder** (see [Running the recovery again](#running-the-recovery-again)).
 - Your share of a channel is unknown until your channel peer has closed the channel on-chain and the closing transaction has confirmed, because the backup only contains the channel state at the time it was made. Until then, the tool lists the channel under "Channels being closed" with its size and shows "unknown amount" as pending. The real amount then appears under "Pending sweep".
 - As soon as the sweep transaction is broadcast, the swept funds are included in "Spendable" and listed under "Sweeping" (unconfirmed) and then "Swept" until the sweep transaction has 6 confirmations. The tool then exits.
 - The recovery process may take anywhere from a few hours to up to two weeks, depending on network conditions and the number of open channels.
@@ -155,6 +155,28 @@ Alternatively, specify the backup file path with the `-b` option:
 ```
 
 
+## Seed scan for missing channels
+
+**First resolve the channels you can recover from a backup.** For a partial backup, add `--scan-seed` to the normal recovery invocation. The scanner starts only after the monitor-based recovery finishes and its node stops. If the backup cannot be opened, the tool stops; it does not silently switch modes. If no usable backup exists, use `--seed-only`. This mode never starts a Lightning node and cannot close a channel.
+
+1. Identify missing peers from your own records, channel-opening invoices, or your LSP. Ask each operator privately: “My node ID is `<public node ID>`. I've lost my channel state. Please force-close our channel using **your latest commitment** and send me the closing transaction ID.” The tool prints your public node ID. Never send anyone your recovery phrase. `--peer-address` only overrides the address of a peer already listed in a backup. Reconnection alone does not guarantee closure of a missing channel.
+2. In a fresh recovery folder, run `./hub-recovery --seed-only`. The default is **discovery only**: no signing, spending, or broadcast. For scans, use a trusted Esplora endpoint (preferably your own) with `--esplora-server`; it sees all queried addresses and can link them. Select the corresponding network with `-n`.
+3. If a peer has not closed yet, or a close is not confirmed, use `--scan-interval 600` to repeat the scan in the **same running process**, or start a new run later in a **fresh folder**. `Ctrl+C` requests a stop; do not restart until the current process has exited. A scan is a snapshot, not evidence that no other funds exist. Indices 0 through 999 are scanned by default; `--scan-start` and `--scan-count` narrow that range at the cost of potentially missing an output.
+4. To spend confirmed matches, use `--sweep-to` with a receiving address **you control**, on the correct network, and set `--fee-rate` in sat/vB. Compare the destination, amount after fees, fee, and transaction ID. In a terminal, type the **full proposed txid** to authorize that exact transaction; press Enter to decline. For unattended use, first review the proposal without approval, then use a **new folder** and pass `--approve-sweep <reviewed-txid>` with the same options. A changed transaction isn't authorized. The ordinary backup sweeper remains independent and uses the Hub wallet automatically.
+
+```bash
+# Backup covers some but not all channels
+./hub-recovery -b channel-backup.json --scan-seed
+# No backup: read-only discovery, repeat every ten minutes
+./hub-recovery --seed-only --scan-interval 600
+# In a fresh folder: review a sweep; this example specifies 2 sat/vB, not a fee recommendation
+./hub-recovery --seed-only --sweep-to YOUR_RECEIVING_ADDRESS --fee-rate 2
+```
+
+**Compatibility:** This fallback targets Alby Hub's embedded **LDK** backend, only for channels created or spliced with LDK's v2 remote-key derivation enabled. [Alby Hub v1.21.2](https://github.com/getAlby/hub/releases/tag/v1.21.2) is the earliest published build verified: its Linux x86_64 native binding enables that setting (binding SHA-256 `ce7564fdcae1214d28ba14c473b770fda5e4eb630a7d77afa9e0091d1947d985`). v1.21.1 is a source tag, not a published GitHub release. Merely upgrading an older channel does not retrofit its keys. This is not a general seed-based recovery tool for other backends, our own commitment transactions, HTLCs, penalties, funding outputs, or already-spent outputs. It cannot infer your channel inventory or prove recovery of your entire balance.
+
+**Report:** `hub-recovery-report.jsonl` in the recovery directory records the public node ID, backup channels and peer connection outcomes, scan ranges and matching outpoints, sweep proposals and broadcast attempts/submissions. It contains sensitive wallet metadata; keep it private. Peer connection is not proof of closure. Submission is not confirmation: check the transaction in your wallet or a trusted explorer. If a broadcast returns an error, check the proposed txid before retrying.
+
 ## While Running the Tool
 
 The tool will prompt for your seed phrase. Avoid entering the seed phrase as a command line argument to prevent it from being stored in shell history.
@@ -178,7 +200,7 @@ If you stopped the tool, it crashed, your computer restarted, or you were asked 
 
 Keep the previous folder: its files (especially `hub-recovery.log`) can help if you need to contact support. Funds that were already recovered by a previous run are in your on-chain wallet and will show up in the new run too.
 
-The tool refuses to start in a folder that contains `ldk_data` or `hub-recovery.state` from a previous run. It never changes or deletes those files.
+The tool refuses to start in a folder that contains `ldk_data`, `hub-recovery.state`, or `hub-recovery-report.jsonl` from a previous run. It never changes or deletes those files.
 
 ## If a peer's address has changed
 
@@ -247,4 +269,4 @@ Reach out to our support at <https://getalby.com/help> , here to assist! 😊
 
 You can test the tool on Mutinynet with the following command (in a new, empty folder): `./hub-recovery-linux-x86_64  -n signet --esplora-server https://mutinynet.com/api`
 
-See [AGENTS.md](AGENTS.md) for a complete end-to-end test on Mutinynet.
+See [AGENTS.md](AGENTS.md) for the end-to-end test on Mutinynet. For its unattended SCB recovery command, add `--confirm-force-close` only after verifying the intended test channels. The corresponding completion message is now `Backup recovery finished`.

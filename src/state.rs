@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Deserialize, Serialize, Copy, Clone, PartialEq)]
 pub enum ChannelState {
     Pending,
-    ForceCloseInitiated,
+    // A successful connection is not proof of an on-chain close.
+    PeerConnected,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::mpsc;
@@ -22,7 +23,11 @@ use url::Url;
 
 mod balance;
 mod scb;
+mod seed_scan;
 mod state;
+
+use serde_json::{json, Value};
+const REPORT_FILE: &str = "hub-recovery-report.jsonl";
 
 use scb::EncodedChannelMonitorBackup;
 use state::{ChannelState, State};
@@ -39,15 +44,51 @@ const RERUN_DOCS_URL: &str = "https://github.com/getAlby/hub-recovery#running-th
 const PEER_ADDRESS_DOCS_URL: &str =
     "https://github.com/getAlby/hub-recovery#if-a-peers-address-has-changed";
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 struct Args {
     /// Seed phrase. If you do not provide a value, you will be prompted to enter it.
     #[arg(short = 's', long)]
-    seed: Option<Mnemonic>,
+    seed: Option<String>,
 
     /// Path to the Alby Hub static channel backup file.
     #[arg(short = 'b', long)]
     backup_file: Option<String>,
+
+    /// Scan without a backup. Never starts an LDK node or connects to peers.
+    #[arg(long, conflicts_with_all = ["backup_file", "peer_addresses", "confirm_force_close", "scan_seed"])]
+    seed_only: bool,
+
+    /// Also scan for seed-derived outputs after backup recovery finishes.
+    #[arg(long)]
+    scan_seed: bool,
+
+    /// Confirm irreversible peer force-close requests for the listed backup channels.
+    #[arg(long)]
+    confirm_force_close: bool,
+
+    /// First seed-derived static payment key index to inspect (inclusive).
+    #[arg(long, default_value_t = 0)]
+    scan_start: u32,
+
+    /// Number of consecutive indices per scan.
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    scan_count: u32,
+
+    /// Repeat the same scan until Ctrl-C, waiting this many seconds between passes.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    scan_interval: Option<u64>,
+
+    /// Prepare a sweep to this wallet address; no broadcast without exact transaction approval.
+    #[arg(long, requires = "fee_rate")]
+    sweep_to: Option<bitcoin::Address<bitcoin::address::NetworkUnchecked>>,
+
+    /// Fee in sat/vB for the seed sweep.
+    #[arg(long, requires = "sweep_to", value_parser = clap::value_parser!(u64).range(1..))]
+    fee_rate: Option<u64>,
+
+    /// Authorize only the seed sweep with this exact reviewed transaction ID.
+    #[arg(long, requires = "sweep_to")]
+    approve_sweep: Option<bitcoin::Txid>,
 
     /// LDK network.
     #[arg(short = 'n', long, default_value = "bitcoin")]
@@ -95,20 +136,23 @@ fn setup_logging(verbosity: u8) -> Result<()> {
     Ok(())
 }
 
-fn prompt(p: &str) -> String {
+fn prompt(p: &str) -> Result<String> {
     println!("{}", p);
     let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-    input.trim().to_string()
+    anyhow::ensure!(
+        io::stdin().read_line(&mut input)? != 0,
+        "input closed; no confirmation or value received"
+    );
+    Ok(input.trim().to_string())
 }
 
-fn prompt_parse<T>(p: &str) -> T
+fn prompt_parse<T>(p: &str) -> Result<T>
 where
     T: FromStr,
 {
     loop {
-        match prompt(p).parse::<T>() {
-            Ok(v) => break v,
+        match prompt(p)?.parse::<T>() {
+            Ok(v) => return Ok(v),
             Err(_) => println!("Incorrect input, try again"),
         }
     }
@@ -144,11 +188,11 @@ fn parse_peer_address_overrides(values: &[String]) -> Result<HashMap<PublicKey, 
         .collect()
 }
 
-fn get_scb_path<P: AsRef<Path>>(dir: P, arg: Option<&str>) -> PathBuf {
+fn get_scb_path<P: AsRef<Path>>(dir: P, arg: Option<&str>) -> Result<PathBuf> {
     let dir = dir.as_ref();
 
     if let Some(p) = arg {
-        return dir.join(p);
+        return Ok(dir.join(p));
     }
 
     let detected_default = if let Ok(true) = dir.join(DEFAULT_SCB_FILE).try_exists() {
@@ -164,14 +208,14 @@ fn get_scb_path<P: AsRef<Path>>(dir: P, arg: Option<&str>) -> PathBuf {
             "Enter static channel backup filename (press enter to use default filename: \"{}\"):",
             p
         ),
-        None => "Enter static channel backup file name:".to_string(),
+        None => "Enter static channel backup filename (if none exists, exit and explicitly use --seed-only):".to_string(),
     };
 
     loop {
-        let p = prompt(&prompt_str);
+        let p = prompt(&prompt_str)?;
         if p.trim().is_empty() {
             if let Some(d) = detected_default {
-                break dir.join(d);
+                break Ok(dir.join(d));
             } else {
                 println!("No filename provided, please try again");
                 continue;
@@ -180,34 +224,155 @@ fn get_scb_path<P: AsRef<Path>>(dir: P, arg: Option<&str>) -> PathBuf {
 
         let path = PathBuf::from(&p);
         if path.try_exists().unwrap_or(false) {
-            break path;
+            break Ok(path);
         } else if dir.join(&p).try_exists().unwrap_or(false) {
-            break dir.join(&p);
+            break Ok(dir.join(&p));
         } else {
             println!("File {} not found, please try again", p);
         }
     }
 }
 
-fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
-    let dir = dir.as_ref();
+fn record(report: &mut File, event: Value) -> Result<()> {
+    serde_json::to_writer(&mut *report, &event)?;
+    writeln!(report)?;
+    report.flush()?;
+    Ok(())
+}
+
+fn sweep_destination(args: &Args) -> Result<Option<bitcoin::Address>> {
+    let scanning = args.scan_seed || args.seed_only;
+    anyhow::ensure!(
+        scanning
+            || (args.scan_interval.is_none()
+                && args.sweep_to.is_none()
+                && args.scan_start == 0
+                && args.scan_count == 1000),
+        "scan options require --seed-only or --scan-seed"
+    );
+    anyhow::ensure!(
+        u64::from(args.scan_start) + u64::from(args.scan_count) <= 1000,
+        "scan range exceeds channel index limit"
+    );
+    args.sweep_to
+        .clone()
+        .map(|addr| addr.require_network(args.ldk_network))
+        .transpose()
+        .context("sweep destination does not match selected network")
+}
+
+fn run(args: &Args, dir: &Path) -> Result<()> {
+    let destination = sweep_destination(args)?;
+    let overrides = parse_peer_address_overrides(&args.peer_addresses)?;
+    println!("Stop Alby Hub, and keep it stopped until recovery exits. Never share your recovery phrase with a peer.");
+    let mnemonic = match &args.seed {
+        Some(words) => Mnemonic::parse(words).map_err(|_| anyhow!("invalid recovery phrase"))?,
+        None => prompt_parse("Enter recovery phrase on this trusted computer:")?,
+    };
+    let node_id = scb::recovery_node_id(&mnemonic)?;
+    println!("Recovery node ID: {node_id}");
+    let backup = if args.seed_only {
+        None
+    } else {
+        let path = get_scb_path(dir, args.backup_file.as_deref())?;
+        let scb = scb::load_scb_guess_type(path, &mnemonic)
+            .context("failed to load static channel backup (not falling back to seed-only)")?;
+        anyhow::ensure!(
+            !scb.channels.is_empty() && !scb.monitors.is_empty(),
+            "backup contains no channels or no monitors"
+        );
+        if let Some(ref expected) = scb.node_id {
+            anyhow::ensure!(
+                expected
+                    .parse::<PublicKey>()
+                    .context("invalid node ID in backup")?
+                    == node_id,
+                "recovery phrase does not match backup node ID"
+            );
+        }
+        for peer in overrides.keys() {
+            anyhow::ensure!(
+                scb.channels
+                    .iter()
+                    .any(|c| c.peer_id.parse::<PublicKey>().ok() == Some(*peer)),
+                "override for peer {peer} is not in this backup; contact that peer directly"
+            );
+        }
+        println!("For channels missing from this backup, contact their peer or LSP directly. Ask for a latest-state force-close and its transaction ID; never share your recovery phrase.");
+        println!("Backup channels whose peers may irreversibly close them (on-chain fees apply):");
+        for ch in &scb.channels {
+            println!("  channel {} — peer {}", ch.channel_id, ch.peer_id);
+        }
+        println!("This authorizes contacting the listed peers, not selective closure: a peer may close other channels it has with this node ID.");
+        if !args.confirm_force_close && prompt("Type FORCE CLOSE to contact these peers and request closure, or press Enter to cancel:")? != "FORCE CLOSE" {
+            anyhow::bail!("force-close requests not authorized; no node was started");
+        }
+        Some(scb)
+    };
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut report = options
+        .open(dir.join(REPORT_FILE))
+        .context("could not create a fresh recovery report")?;
+    println!(
+        "Private recovery report: {}",
+        dir.join(REPORT_FILE).display()
+    );
+    record(
+        &mut report,
+        json!({"event":"start", "network":args.ldk_network.to_string(), "backup":backup.is_some(), "node_id":node_id.to_string()}),
+    )?;
+    let (tx, rx) = mpsc::channel();
+    ctrlc::set_handler(move || {
+        let _ = tx.send(());
+    })
+    .context("installing Ctrl-C handler")?;
+    if let Some(scb) = backup {
+        match recover_backup(args, dir, &mnemonic, scb, overrides, &mut report, &rx) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                let _ = record(
+                    &mut report,
+                    json!({"event":"stage_failed", "stage":"backup"}),
+                );
+                return Err(e);
+            }
+        }
+    }
+    if args.seed_only || args.scan_seed {
+        if let Err(e) = scan_passes(args, &mnemonic, destination.as_ref(), &mut report, &rx) {
+            let _ = record(
+                &mut report,
+                json!({"event":"stage_failed", "stage":"seed_scan"}),
+            );
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn recover_backup(
+    args: &Args,
+    dir: &Path,
+    mnemonic: &Mnemonic,
+    scb: scb::StaticChannelBackup,
+    peer_address_overrides: HashMap<PublicKey, SocketAddress>,
+    report: &mut File,
+    rx: &mpsc::Receiver<()>,
+) -> Result<bool> {
     let mut state = State::default();
-    let peer_address_overrides = parse_peer_address_overrides(&args.peer_addresses)?;
-
-    println!("Please make sure Alby Hub is not running before continuing.");
-
-    let mnemonic = args.seed.clone().unwrap_or_else(|| {
-        const SAMPLE: &str =
-            "hotel obvious agent lecture gadget evil jealous keen fragile before damp clarify";
-        let prompt = format!("Enter recovery phrase (12 words, e.g.: {}):", SAMPLE);
-        prompt_parse(&prompt)
-    });
-
-    let scb_path = get_scb_path(dir, args.backup_file.as_deref());
-
-    let scb = scb::load_scb_guess_type(scb_path, &mnemonic)
-        .context("failed to load static channel backup file")?;
-
+    for ch in &scb.channels {
+        record(
+            report,
+            json!({"event":"backup_channel", "channel_id":ch.channel_id, "peer_id":ch.peer_id, "funding_tx_id":ch.funding_tx_id}),
+        )?;
+    }
     info!("initializing recovery state");
     scb.channels.iter().for_each(|ch| {
         state.set_channel_state(&ch.peer_id, &ch.channel_id, ChannelState::Pending);
@@ -218,7 +383,7 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
 
     let mut builder = ldk_node::Builder::new();
     builder
-        .set_entropy_bip39_mnemonic(mnemonic, None)
+        .set_entropy_bip39_mnemonic(mnemonic.clone(), None)
         .set_network(args.ldk_network)
         .set_storage_dir_path(
             dir.join(LDK_DIR)
@@ -252,17 +417,17 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
 
     println!("Synchronizing wallets...");
     if let Err(e) = node.sync_wallets() {
-        error!("failed to perform initial wallet synchronization: {:?}", e);
-        eprintln!("Failed to synchronize wallets: {:#}", e);
+        node.stop()
+            .context("stopping node after initial synchronization failed")?;
+        return Err(e)
+            .context("initial synchronization failed; no peer connections were requested");
     }
+    let mut synced = true;
 
     let mut connected_peers = HashSet::new();
     let mut failed_peers = HashSet::new();
 
     println!("Found {} channel(s) in backup.", scb.channels.len());
-    if scb.channels.is_empty() {
-        return Err(anyhow!("this channel backup does not have any channels"));
-    }
 
     // NOTE: simply connecting to peers with channel monitors but an empty channel manager
     // will request channels to be force closed
@@ -297,6 +462,7 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
             failed_peers.insert(ch.peer_id.clone());
         } else {
             info!("connected to peer {} {}", peer_addr, ch.peer_id);
+            failed_peers.remove(&ch.peer_id);
             println!("     connected");
             connected_peers.insert(ch.peer_id.clone());
         }
@@ -304,7 +470,7 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
 
     if !failed_peers.is_empty() {
         println!("Failed to connect to the following peers:");
-        for peer in failed_peers {
+        for peer in &failed_peers {
             println!("  {}", peer);
         }
         println!("Please check the logs for details.");
@@ -314,6 +480,12 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
         );
     }
 
+    for ch in &scb.channels {
+        record(
+            report,
+            json!({"event":"peer_contact", "channel_id":ch.channel_id, "peer_id":ch.peer_id, "connected":connected_peers.contains(&ch.peer_id)}),
+        )?;
+    }
     // For all newly connected peers, update their channels' state.
     for ch in scb.channels.iter() {
         if connected_peers.contains(&ch.peer_id)
@@ -322,11 +494,7 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
                 .unwrap_or(ChannelState::Pending)
                 == ChannelState::Pending
         {
-            state.set_channel_state(
-                &ch.peer_id,
-                &ch.channel_id,
-                ChannelState::ForceCloseInitiated,
-            );
+            state.set_channel_state(&ch.peer_id, &ch.channel_id, ChannelState::PeerConnected);
         }
     }
 
@@ -334,12 +502,13 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
         .save(dir.join(STATE_FILE))
         .context("failed to save recovery state")?;
 
+    if state.has_pending_channels() {
+        println!("Some backup peers were not reached. Contact them to request closure using their latest state.");
+    }
     println!("Waiting for channel recovery to complete. This may take a while...");
     println!("You can stop this program by pressing Ctrl-C.");
     println!("To run the recovery again later, see: {}", RERUN_DOCS_URL);
-    let (tx, rx) = mpsc::channel();
-    ctrlc::set_handler(move || tx.send(()).expect("Could not send signal on channel."))
-        .expect("Error setting Ctrl-C handler");
+    let mut complete = false;
 
     let explorer_tx_base =
         balance::explorer_tx_base(args.ldk_network, args.esplora_server.as_str());
@@ -355,9 +524,11 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
 
         if now.duration_since(last_balance).as_secs() >= 3 {
             if balance::check_and_print_balances(&node, explorer_tx_base.as_deref(), &scb.channels)
+                && synced
             {
                 info!("no more pending funds, stopping the node");
-                println!("Recovery completed successfully");
+                complete = true;
+                println!("Backup recovery finished: LDK reports no pending monitored funds. This does not account for channels missing from the backup.");
                 println!(
                     "Your on-chain wallet now holds {} spendable sats.",
                     node.list_balances().spendable_onchain_balance_sats
@@ -370,8 +541,10 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
         if now.duration_since(last_sync).as_secs() >= 4 {
             info!("syncing wallets");
             if let Err(e) = node.sync_wallets() {
+                synced = false;
                 error!("failed to sync wallets: {:?}", e);
             } else {
+                synced = true;
                 info!("wallets synced");
             }
             last_sync = now;
@@ -381,7 +554,8 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
             match node.next_event() {
                 Some(event) => {
                     info!("event: {:?}", event);
-                    node.event_handled();
+                    node.event_handled()
+                        .context("failed to acknowledge LDK event")?;
                 }
                 None => break,
             }
@@ -392,8 +566,151 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
 
     info!("stopping node");
     node.stop().context("failed to stop LDK node")?;
-    info!("done");
+    record(
+        report,
+        json!({"event":"backup_finished", "no_pending_monitored_funds":complete, "wallet_spendable_sat":node.list_balances().spendable_onchain_balance_sats}),
+    )?;
+    Ok(complete)
+}
 
+fn sweep_approved(
+    txid: bitcoin::Txid,
+    approved: Option<bitcoin::Txid>,
+    ask: impl FnOnce() -> Result<String>,
+) -> Result<bool> {
+    if let Some(expected) = approved {
+        anyhow::ensure!(
+            expected == txid,
+            "sweep changed; review the new proposal before approving"
+        );
+        return Ok(true);
+    }
+    Ok(ask()? == txid.to_string())
+}
+
+/// Scan only after the SCB node has stopped, never alongside its monitor sweeper.
+fn scan_passes(
+    args: &Args,
+    mnemonic: &Mnemonic,
+    destination: Option<&bitcoin::Address>,
+    report: &mut File,
+    rx: &mpsc::Receiver<()>,
+) -> Result<()> {
+    println!("Seed scan cannot find open channels or make unknown peers close. Ask each missing peer or LSP to force-close using their latest state, then scan again after confirmation.");
+    println!("The configured Esplora server can associate all queried addresses with this recovery. Prefer your own server.");
+    let mut pass = 0u64;
+    loop {
+        if rx.try_recv().is_ok() {
+            break;
+        }
+        pass += 1;
+        println!(
+            "Seed scan pass {pass}: indices {} through {} ...",
+            args.scan_start,
+            args.scan_start + args.scan_count - 1
+        );
+        record(
+            report,
+            json!({"event":"scan_started", "pass":pass, "start":args.scan_start, "count":args.scan_count}),
+        )?;
+        let scan = seed_scan::discover(
+            mnemonic,
+            args.ldk_network,
+            &args.esplora_server,
+            args.scan_start,
+            args.scan_count,
+        )?;
+        for output in scan.outputs() {
+            println!(
+                "  {}: {} sats, index {}, {}, {}",
+                output.outpoint,
+                output.value_sat,
+                output.index,
+                output.kind,
+                if output.confirmed {
+                    "confirmed"
+                } else {
+                    "unconfirmed"
+                }
+            );
+            record(
+                report,
+                json!({"event":"seed_output", "pass":pass, "outpoint":output.outpoint.to_string(), "value_sat":output.value_sat, "index":output.index, "kind":output.kind, "confirmed":output.confirmed}),
+            )?;
+        }
+        println!(
+            "{} matching unspent output(s) in this range. This is not a count of lost channels.",
+            scan.outputs().len()
+        );
+        record(
+            report,
+            json!({"event":"scan_finished", "pass":pass, "matching_outputs":scan.outputs().len()}),
+        )?;
+        if let (Some(dest), Some(rate)) = (destination, args.fee_rate) {
+            if scan.outputs().iter().any(|o| o.confirmed) {
+                let plan = scan.sweep(dest, rate)?;
+                anyhow::ensure!(
+                    plan.tx.output.len() == 1
+                        && plan.tx.output[0].script_pubkey == dest.script_pubkey(),
+                    "unexpected sweep destination"
+                );
+                let txid = plan.tx.compute_txid();
+                let net = plan.tx.output[0].value.to_sat();
+                println!(
+                    "Sweep proposal: {} input(s), {} sats to {}, fee {} sats, txid {}.",
+                    plan.tx.input.len(),
+                    net,
+                    dest,
+                    plan.fee_sat,
+                    txid
+                );
+                record(
+                    report,
+                    json!({"event":"sweep_proposed", "pass":pass, "txid":txid.to_string(), "destination":dest.to_string(), "net_sat":net, "fee_sat":plan.fee_sat, "inputs":plan.tx.input.iter().map(|i|i.previous_output.to_string()).collect::<Vec<_>>()}),
+                )?;
+                let approved = sweep_approved(txid, args.approve_sweep, || {
+                    if io::stdin().is_terminal() {
+                        prompt("Check the destination and fee. Type the full txid to broadcast, or press Enter to leave it unspent:")
+                    } else {
+                        Ok(String::new())
+                    }
+                })?;
+                if rx.try_recv().is_ok() {
+                    break;
+                }
+                if approved {
+                    // Keep the intended txid even if the server accepts the transaction but its response is lost.
+                    record(
+                        report,
+                        json!({"event":"broadcast_attempt", "txid":txid.to_string()}),
+                    )?;
+                    let sent = scan.broadcast(&plan).context("broadcast not verified; check the proposed transaction ID on-chain before retrying")?;
+                    anyhow::ensure!(
+                        sent == txid,
+                        "Esplora returned a different transaction ID; verify broadcast manually"
+                    );
+                    record(
+                        report,
+                        json!({"event":"broadcast_submitted", "txid":sent.to_string()}),
+                    )?;
+                    println!("Submitted {sent}. Verify confirmation in your destination wallet.");
+                } else {
+                    println!("Sweep not broadcast.");
+                }
+            }
+        }
+        match args.scan_interval {
+            Some(seconds) => {
+                println!("Next pass in {seconds} seconds; Ctrl-C to stop.");
+                if rx.recv_timeout(Duration::from_secs(seconds))
+                    != Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
     Ok(())
 }
 
@@ -405,7 +722,7 @@ fn run<P: AsRef<Path>>(args: &Args, dir: P) -> Result<()> {
 /// outdated commitment transaction, which the peer can then penalize.
 fn find_previous_run_data<P: AsRef<Path>>(dir: P) -> Vec<PathBuf> {
     let dir = dir.as_ref();
-    [LDK_DIR, STATE_FILE]
+    [LDK_DIR, STATE_FILE, REPORT_FILE]
         .iter()
         .map(|p| dir.join(p.trim_start_matches("./")))
         .filter(|p| p.try_exists().unwrap_or(true))
@@ -421,7 +738,9 @@ fn print_folder_used_instructions(dir: &Path, found: &[PathBuf]) {
         eprintln!("  {}", p.display());
     }
     eprintln!();
-    eprintln!("The recovery tool cannot be run twice in the same folder. Nothing has been changed.");
+    eprintln!(
+        "The recovery tool cannot be run twice in the same folder. Nothing has been changed."
+    );
     eprintln!("To run the recovery again, follow the instructions here:");
     eprintln!("  {}", RERUN_DOCS_URL);
 }
@@ -444,26 +763,24 @@ fn get_local_dir(use_cwd: bool) -> Result<PathBuf> {
 fn main() {
     let args = Args::parse();
 
-    setup_logging(args.verbosity).unwrap();
-
     let local_dir = match get_local_dir(args.use_workdir) {
         Ok(d) => d,
         Err(e) => {
-            error!("failed to get own directory: {:?}", e);
-            return;
+            eprintln!("failed to get recovery directory: {e:#}");
+            std::process::exit(1);
         }
     };
 
     let previous_run_data = find_previous_run_data(&local_dir);
     if !previous_run_data.is_empty() {
-        error!(
-            "refusing to run: folder already used for a recovery attempt (found {:?})",
-            previous_run_data
-        );
         print_folder_used_instructions(&local_dir, &previous_run_data);
         std::process::exit(1);
     }
 
+    if let Err(e) = setup_logging(args.verbosity) {
+        eprintln!("failed to initialize log: {e:#}");
+        std::process::exit(1);
+    }
     if let Err(e) = run(&args, &local_dir) {
         error!("recovery failed: {:?}", e);
 
@@ -471,6 +788,7 @@ fn main() {
             "Recovery failed; error: {:#} (see the {} file for details)",
             e, LOG_FILE
         );
+        std::process::exit(1);
     }
 }
 
@@ -479,6 +797,19 @@ mod tests {
     use super::*;
 
     const NODE_ID: &str = "037e702144c4fa485d42f0f69864e943605823763866cf4bf619d2d2cf2eda420b";
+
+    #[test]
+    fn sweep_requires_exact_proposal() {
+        use bitcoin::hashes::Hash;
+        let txid = bitcoin::Txid::from_byte_array([1; 32]);
+        let other = bitcoin::Txid::from_byte_array([2; 32]);
+        assert!(sweep_approved(txid, Some(other), || panic!("must not reprompt")).is_err());
+        assert!(sweep_approved(txid, Some(txid), || panic!("unexpected prompt")).unwrap());
+        for input in ["", "yes", "FORCE CLOSE", &other.to_string()] {
+            assert!(!sweep_approved(txid, None, || Ok(input.into())).unwrap());
+        }
+        assert!(sweep_approved(txid, None, || Ok(txid.to_string())).unwrap());
+    }
 
     #[test]
     fn test_parse_peer_address_overrides() {
