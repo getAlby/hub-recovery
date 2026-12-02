@@ -20,8 +20,8 @@ jobs:
           { host: ubuntu-22.04, tool: cargo, target: x86_64-unknown-linux-gnu,    output: hub-recovery },
           { host: ubuntu-22.04, tool: cross, target: aarch64-unknown-linux-gnu,   output: hub-recovery },
           { host: windows-2022, tool: cargo, target: x86_64-pc-windows-msvc,      output: hub-recovery.exe },
-          { host: macos-14,     tool: cargo, target: x86_64-apple-darwin,         output: hub-recovery },
-          { host: macos-14,     tool: cargo, target: aarch64-apple-darwin,        output: hub-recovery },
+          { host: macos-15,     tool: cargo, target: x86_64-apple-darwin,         output: hub-recovery },
+          { host: macos-15,     tool: cargo, target: aarch64-apple-darwin,        output: hub-recovery },
         ]
     runs-on: ${{ matrix.build.host }}
     steps:
@@ -53,7 +53,7 @@ jobs:
           path: target/${{ matrix.build.target }}/release/${{ matrix.build.output }}
 
   make-macos-universal:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: build
     steps:
       - name: Download macOS artifacts
