@@ -176,7 +176,7 @@ The recovery phrase does not tell the tool who your channel peers were. **To clo
 
 To find a peer's address, look up nodes you remember on a Lightning explorer such as <https://amboss.space>. The LSPs that Alby Hub suggests are listed in <https://getalby.com/api/internal/channel_suggestions>.
 
-The tool connects to each peer and asks it to force-close every channel it has with your node. This cannot be undone, and on-chain fees apply. The tool then waits until the closes are confirmed, and scans for and sweeps the payouts. If you stop it before that, or a peer was offline, run it again later in a **new, empty folder** (see [Running the recovery again](#running-the-recovery-again)). If you cannot find a peer's address, ask the peer to force-close the channel.
+The tool connects to each peer and asks it to force-close every channel it has with your node. This cannot be undone, and on-chain fees apply. The tool then waits until the closes are confirmed, scans for the payouts, sweeps them to your on-chain wallet and waits for the sweep to confirm. If a channel was closed but its closing transaction is not confirmed yet, the tool first sweeps the payouts that are ready, then waits for the others to become spendable and sweeps them too. If you stop it before that, or a peer was offline, run it again later in a **new, empty folder** (see [Running the recovery again](#running-the-recovery-again)). If you cannot find a peer's address, ask the peer to force-close the channel.
 
 ## While Running the Tool
 

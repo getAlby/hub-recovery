@@ -294,7 +294,7 @@ fn failed_seed_scan_queries_only_esplora_and_preserves_partial_report() {
 // All HTTP interactions use a disposable loopback fixture; verify the bytes sent
 // by the CLI without borrowing its fee or wallet-derivation implementation.
 #[test]
-fn full_scan_sweeps_only_confirmed_payouts_to_first_hub_receive_address() {
+fn full_scan_sweeps_ready_then_waiting_payouts_to_first_hub_receive_address() {
     use bitcoin::{
         absolute, consensus, transaction, Address, Amount, Network, OutPoint, Transaction, TxIn,
         TxOut,
@@ -307,6 +307,8 @@ fn full_scan_sweeps_only_confirmed_payouts_to_first_hub_receive_address() {
     let server = thread::spawn(move || {
         let mut queries = HashSet::new();
         let mut funding = Vec::<Transaction>::new();
+        let mut sweeps = Vec::<String>::new();
+        let mut sweeps_checked = HashSet::new();
         for conn in listener.incoming() {
             let mut conn = conn.unwrap();
             let mut reader = BufReader::new(&conn);
@@ -379,8 +381,14 @@ fn full_scan_sweeps_only_confirmed_payouts_to_first_hub_receive_address() {
                     assert_eq!(queries.len(), 2000);
                     br#"{"6":1.8}"#.to_vec()
                 }
+                // The second payout's closing transaction and both sweeps
+                // confirm as soon as the tool asks about them.
                 ["tx", id, "status"] => {
-                    assert_eq!(*id, funding[0].compute_txid().to_string());
+                    if sweeps.contains(&id.to_string()) {
+                        sweeps_checked.insert(id.to_string());
+                    } else {
+                        assert!(funding.iter().any(|f| f.compute_txid().to_string() == *id));
+                    }
                     br#"{"confirmed":true}"#.to_vec()
                 }
                 ["tx", _, "outspend", "0"] => br#"{"spent":false}"#.to_vec(),
@@ -389,11 +397,14 @@ fn full_scan_sweeps_only_confirmed_payouts_to_first_hub_receive_address() {
                     reader.read_exact(&mut raw).unwrap();
                     let tx: Transaction =
                         consensus::deserialize(&hex::decode(raw).unwrap()).unwrap();
+                    // The payout that was ready is swept first, the one that
+                    // had to wait for its closing transaction second.
                     assert_eq!(tx.input.len(), 1);
                     assert_eq!(
                         tx.input[0].previous_output,
-                        OutPoint::new(funding[0].compute_txid(), 0)
+                        OutPoint::new(funding[sweeps.len()].compute_txid(), 0)
                     );
+                    sweeps.push(tx.compute_txid().to_string());
                     assert_eq!(tx.output.len(), 1);
                     assert_eq!(
                         Address::from_script(&tx.output[0].script_pubkey, Network::Bitcoin)
@@ -414,7 +425,7 @@ fn full_scan_sweeps_only_confirmed_payouts_to_first_hub_receive_address() {
             )
             .unwrap();
             conn.write_all(&body).unwrap();
-            if post {
+            if sweeps.len() == 2 && sweeps_checked.len() == 2 {
                 return;
             }
         }
@@ -439,6 +450,17 @@ fn full_scan_sweeps_only_confirmed_payouts_to_first_hub_receive_address() {
     );
     let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
     assert!(report.contains("broadcast_submitted") && report.contains("\"fee_rate_sat_vb\":2"));
+    assert_eq!(report.matches("broadcast_submitted").count(), 2);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    for line in [
+        "Found 2 payout(s) to recover:",
+        "50000 sats: ready to sweep",
+        "50000 sats: channel was closed, waiting to become spendable",
+        "50000 sats: now spendable",
+        "Recovery completed successfully.",
+    ] {
+        assert!(stdout.contains(line), "missing {line:?} in:\n{stdout}");
+    }
     assert!(!report.contains(&words));
     assert!(!folder.0.join("ldk_data").exists());
     server.join().unwrap();

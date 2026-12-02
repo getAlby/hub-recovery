@@ -19,7 +19,7 @@ use log::{error, info};
 use serde_json::json;
 
 use crate::{
-    check_stop, parse_peer_address_overrides, record, seed_scan, Args, Cancelled, LDK_DIR,
+    balance, check_stop, parse_peer_address_overrides, record, seed_scan, Args, Cancelled, LDK_DIR,
 };
 
 /// How long to wait for a peer's `channel_reestablish` messages after connecting.
@@ -292,14 +292,23 @@ fn wait_for_closes(
     }
 }
 
-fn submit_sweep(
-    scan: &seed_scan::Scan,
+/// Sweeps the payouts that are spendable now to `dest`. Returns the sweep
+/// transaction and the amount that reaches the wallet, or `None` if no payout
+/// is worth the fee to sweep it.
+fn sweep_spendable(
+    scan: &mut seed_scan::Scan,
     dest: &bitcoin::Address,
-    rate: u64,
+    explorer_tx_base: Option<&str>,
     pass: u64,
     report: &mut File,
     rx: &mpsc::Receiver<()>,
-) -> Result<()> {
+) -> Result<Option<(bitcoin::Txid, u64)>> {
+    check_stop(rx)?;
+    let rate = scan.fee_rate()?;
+    if !scan.can_sweep(rate) {
+        println!("Nothing to sweep: the payout is smaller than the fee to sweep it at the current fee rate ({rate} sat/vB).");
+        return Ok(None);
+    }
     let plan = scan.sweep(dest, rate)?;
     anyhow::ensure!(
         plan.tx.output.len() == 1 && plan.tx.output[0].script_pubkey == dest.script_pubkey(),
@@ -308,13 +317,10 @@ fn submit_sweep(
     let txid = plan.tx.compute_txid();
     let net = plan.tx.output[0].value.to_sat();
     println!(
-        "Sweep proposal: {} input(s), {} sats to {}, fee {} sats, txid {}.",
-        plan.tx.input.len(),
-        net,
-        dest,
-        plan.fee_sat,
-        txid
+        "Sweeping {} sats to your on-chain wallet {} (fee {} sats)...",
+        net, dest, plan.fee_sat
     );
+    info!("sweep {} spends {} payout(s)", txid, plan.tx.input.len());
     record(
         report,
         json!({"event":"sweep_proposed", "pass":pass, "txid":txid.to_string(), "destination":dest.to_string(), "fee_rate_sat_vb":rate, "net_sat":net, "fee_sat":plan.fee_sat, "inputs":plan.tx.input.iter().map(|i|i.previous_output.to_string()).collect::<Vec<_>>()}),
@@ -337,8 +343,82 @@ fn submit_sweep(
         report,
         json!({"event":"broadcast_submitted", "txid":sent.to_string()}),
     )?;
-    println!("Submitted {sent}. Verify confirmation in your destination wallet.");
-    Ok(())
+    println!(
+        "  Sent: {}",
+        match explorer_tx_base {
+            Some(base) => format!("{base}{sent}"),
+            None => sent.to_string(),
+        }
+    );
+    scan.forget_swept(&plan);
+    Ok(Some((sent, net)))
+}
+
+fn waiting_payouts(scan: &seed_scan::Scan) -> usize {
+    scan.outputs().iter().filter(|o| !o.confirmed).count()
+}
+
+/// Waits until the payouts of channels whose closing transaction is not
+/// confirmed yet can be spent. Returns whether any became spendable.
+fn wait_for_spendable(scan: &mut seed_scan::Scan, rx: &mpsc::Receiver<()>) -> Result<bool> {
+    if waiting_payouts(scan) == 0 {
+        return Ok(false);
+    }
+    println!("Waiting for {} payout(s) to become spendable. This can take a while. You can stop with Ctrl-C and run again later in a new folder.", waiting_payouts(scan));
+    let start = Instant::now();
+    let mut any_spendable = false;
+    loop {
+        // A failed request is retried on the next round.
+        match scan.refresh_waiting() {
+            Ok(refreshed) => {
+                for value in refreshed.spendable_sat {
+                    println!("  {value} sats: now spendable");
+                    any_spendable = true;
+                }
+                for value in refreshed.gone_sat {
+                    println!("  {value} sats: the closing transaction is no longer known. Run again later in a new folder.");
+                }
+            }
+            Err(e) => error!("failed to check waiting payouts: {:#}", e),
+        }
+        let waiting = waiting_payouts(scan);
+        if waiting == 0 {
+            return Ok(any_spendable);
+        }
+        if start.elapsed() >= CLOSE_WAIT_LIMIT {
+            println!("{waiting} payout(s) are still not spendable. Run again later in a new folder to recover them.");
+            return Ok(any_spendable);
+        }
+        sleep_unless_stopped(rx, CLOSE_POLL_INTERVAL)?;
+    }
+}
+
+/// Waits until the sweeps are confirmed. Returns `false` if it gave up.
+fn wait_for_sweeps(
+    scan: &seed_scan::Scan,
+    sweeps: &[(bitcoin::Txid, u64)],
+    rx: &mpsc::Receiver<()>,
+) -> Result<bool> {
+    println!("Waiting for the sweep to confirm. Your funds are already on their way, so you can stop with Ctrl-C.");
+    let start = Instant::now();
+    loop {
+        let confirmed = sweeps.iter().all(|(txid, _)| {
+            scan.tx_confirmed(*txid)
+                .unwrap_or_else(|e| {
+                    error!("failed to check sweep {}: {:#}", txid, e);
+                    None
+                })
+                .unwrap_or(false)
+        });
+        if confirmed {
+            return Ok(true);
+        }
+        if start.elapsed() >= CLOSE_WAIT_LIMIT {
+            println!("The sweep is still not confirmed. It can still confirm later; check the transaction above in a block explorer.");
+            return Ok(false);
+        }
+        sleep_unless_stopped(rx, CLOSE_POLL_INTERVAL)?;
+    }
 }
 
 fn scan_and_sweep(
@@ -348,18 +428,17 @@ fn scan_and_sweep(
     report: &mut File,
     rx: &mpsc::Receiver<()>,
 ) -> Result<()> {
-    if peers_contacted {
-        println!("The scan only finds payouts of channels that are closed. For channels of peers you did not enter, run again in a new folder with their addresses.");
+    let other_channels_hint = if peers_contacted {
+        "For channels with peers you did not enter, run again in a new folder with their addresses."
     } else {
-        println!("The scan only finds payouts of channels that are closed. To close channels that are still open, run again in a new folder with --peer-address <node_id>@<host>:<port> for each peer, or ask the peer to force-close.");
-    }
+        "To close channels that are still open, run again in a new folder and enter the address of each channel peer (--peer-address <node_id>@<host>:<port>), or ask the peer to force-close."
+    };
     check_stop(rx)?;
-    let pass = 1;
     let count = u32::from(ldk_node::lightning::sign::STATIC_PAYMENT_KEY_COUNT);
-    println!("Scanning all {count} key indices. Eligible confirmed payouts will be swept to the on-chain wallet restored by this phrase.");
+    println!("Scanning for your funds. This takes a few minutes.");
     record(
         report,
-        json!({"event":"scan_started", "pass":pass, "start":0, "count":count}),
+        json!({"event":"scan_started", "pass":1, "start":0, "count":count}),
     )?;
     let scan = seed_scan::discover(
         mnemonic,
@@ -370,39 +449,74 @@ fn scan_and_sweep(
         || check_stop(rx),
     );
     check_stop(rx)?;
-    let scan = scan?;
+    let mut scan = scan?;
     for output in scan.outputs() {
-        println!(
-            "  {}: {} sats, index {}, {}, {}",
-            output.outpoint,
-            output.value_sat,
-            output.index,
-            output.kind,
-            if output.confirmed {
-                "confirmed"
-            } else {
-                "unconfirmed"
-            }
+        info!(
+            "found payout {}: {} sats, index {}, {}, confirmed: {}",
+            output.outpoint, output.value_sat, output.index, output.kind, output.confirmed
         );
         record(
             report,
-            json!({"event":"seed_output", "pass":pass, "outpoint":output.outpoint.to_string(), "value_sat":output.value_sat, "index":output.index, "kind":output.kind, "confirmed":output.confirmed}),
+            json!({"event":"seed_output", "pass":1, "outpoint":output.outpoint.to_string(), "value_sat":output.value_sat, "index":output.index, "kind":output.kind, "confirmed":output.confirmed}),
         )?;
     }
-    println!(
-        "{} matching unspent output(s) in this range. This is not a count of lost channels.",
-        scan.outputs().len()
-    );
     record(
         report,
-        json!({"event":"scan_finished", "pass":pass, "matching_outputs":scan.outputs().len()}),
+        json!({"event":"scan_finished", "pass":1, "matching_outputs":scan.outputs().len()}),
     )?;
-    if scan.outputs().iter().any(|o| o.confirmed) {
-        check_stop(rx)?;
-        let destination = seed_scan::hub_receive_address(mnemonic, args.ldk_network)?;
-        let rate = scan.fee_rate()?;
-        submit_sweep(&scan, &destination, rate, pass, report, rx)?;
+    if scan.outputs().is_empty() {
+        println!("No funds found. The scan only finds funds of channels that are closed.");
+        println!("{other_channels_hint}");
+        return Ok(());
     }
+    println!("Found {} payout(s) to recover:", scan.outputs().len());
+    for output in scan.outputs() {
+        println!(
+            "  {} sats: {}",
+            output.value_sat,
+            if output.confirmed {
+                "ready to sweep"
+            } else {
+                "channel was closed, waiting to become spendable"
+            }
+        );
+    }
+    let destination = seed_scan::hub_receive_address(mnemonic, args.ldk_network)?;
+    let explorer_tx_base =
+        balance::explorer_tx_base(args.ldk_network, args.esplora_server.as_str());
+    let explorer_tx_base = explorer_tx_base.as_deref();
+
+    // Sweep in two steps, so that a slow close does not hold back the payouts
+    // that are spendable already.
+    let mut sweeps = Vec::new();
+    if scan.outputs().iter().any(|o| o.confirmed) {
+        sweeps.extend(sweep_spendable(
+            &mut scan,
+            &destination,
+            explorer_tx_base,
+            1,
+            report,
+            rx,
+        )?);
+    }
+    if wait_for_spendable(&mut scan, rx)? {
+        sweeps.extend(sweep_spendable(
+            &mut scan,
+            &destination,
+            explorer_tx_base,
+            2,
+            report,
+            rx,
+        )?);
+    }
+    if sweeps.is_empty() || !wait_for_sweeps(&scan, &sweeps, rx)? {
+        return Ok(());
+    }
+    let recovered: u64 = sweeps.iter().map(|(_, sats)| sats).sum();
+    println!(
+        "Recovery completed successfully. {recovered} sats were recovered to your on-chain wallet."
+    );
+    println!("If you had other channels: {other_channels_hint}");
     Ok(())
 }
 

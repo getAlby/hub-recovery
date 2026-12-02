@@ -446,6 +446,13 @@ pub fn discover(
     })
 }
 
+/// Values, in sats, of the waiting payouts that changed in `Scan::refresh_waiting`.
+#[derive(Default)]
+pub struct Refreshed {
+    pub spendable_sat: Vec<u64>,
+    pub gone_sat: Vec<u64>,
+}
+
 // ldk-node's on-chain wallet uses the mnemonic master directly, NOT the
 // re-rooted LDK channel key. External address zero is in every fresh restore.
 pub fn hub_receive_address(mnemonic: &Mnemonic, network: Network) -> Result<Address> {
@@ -492,6 +499,52 @@ impl Scan {
 
     pub fn outputs(&self) -> &[Found] {
         &self.found
+    }
+    /// Whether `txid` is confirmed, or `None` if the server does not know it.
+    pub fn tx_confirmed(&self, txid: Txid) -> Result<Option<bool>> {
+        let Some(bytes) = self.backend.optional(&format!("/tx/{txid}/status"), 4096)? else {
+            return Ok(None);
+        };
+        let status: Status = serde_json::from_slice(&bytes)?;
+        Ok(Some(status.confirmed))
+    }
+    /// Checks the payouts whose closing transaction was not confirmed yet.
+    /// Those that are confirmed now become spendable; those whose closing
+    /// transaction the server no longer knows are dropped.
+    pub fn refresh_waiting(&mut self) -> Result<Refreshed> {
+        let mut refreshed = Refreshed::default();
+        let mut i = 0;
+        while i < self.found.len() {
+            if !self.found[i].confirmed {
+                match self.tx_confirmed(self.found[i].outpoint.txid)? {
+                    Some(true) => {
+                        self.found[i].confirmed = true;
+                        refreshed.spendable_sat.push(self.found[i].value_sat);
+                    }
+                    Some(false) => {}
+                    None => {
+                        refreshed.gone_sat.push(self.found.remove(i).value_sat);
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(refreshed)
+    }
+    /// Whether any spendable payout is worth more than the fee to sweep it.
+    pub fn can_sweep(&self, fee_rate_sat_vb: u64) -> bool {
+        economic_inputs(&self.found, fee_rate_sat_vb).is_ok()
+    }
+    /// Forgets the payouts spent by `plan`, so that a later sweep skips them.
+    pub fn forget_swept(&mut self, plan: &Plan) {
+        self.found.retain(|f| {
+            !plan
+                .tx
+                .input
+                .iter()
+                .any(|input| input.previous_output == f.outpoint)
+        });
     }
     pub fn sweep(&self, destination: &Address, fee_rate_sat_vb: u64) -> Result<Plan> {
         ensure!(

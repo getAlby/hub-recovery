@@ -164,7 +164,8 @@ def fixture(case):
         h.event('wrong-seed-only',indices=1000,matches=0)
         # A phrase alone cannot see an open channel. Recover the first payout,
         # then restore B and reconnect to A to prompt the other commitment.
-        run_tool('already-closed',['--seed-only']); mine(2)
+        # The tool waits for its sweep to confirm, so blocks are mined while it runs.
+        run_tool('already-closed',['--seed-only'],mining=True); mine(2)
         traces(outs[:1]); assert still_open()
         restore.start(restore_env,ids['B'],'reconnect-B')
         assert still_open()
@@ -172,7 +173,7 @@ def fixture(case):
         h.wait('peer closed remaining funding',lambda:not still_open()); mine(3)
         h.event('manual-reconnect-closed-channel',commitment=spend(open_out['txid'],open_out['vout'])['txid'])
         h.stop('B')
-        run_tool('newly-closed',['--seed-only']); mine(2)
+        run_tool('newly-closed',['--seed-only'],mining=True); mine(2)
     sync(); net=traces(outs)
     restore.verify(restore_env,ids['B'],net)
     h.event('case-passed',case=case,net_sat=net,gross_sat=100000,fee_sat=100000-net)
