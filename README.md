@@ -32,7 +32,7 @@ If VSS is not enabled or you’re using a self-hosted/free Hub, follow these ste
 
    **Important:** Most users should choose option A. Option B is for advanced users without an Alby Account.
 
-4. Make sure your Alby Hub is **not running**, then launch the tool. Review the peers before confirming the force-close request: a peer may close other channels with the same node ID. For unattended backup recovery, `--confirm-force-close` skips this prompt.
+4. Make sure your Alby Hub is **not running**, then launch the tool from the new folder and follow the on-screen instructions.
 
 5. Once the recovery process starts, the application will periodically display the wallet balance. Keep it running until it finishes. If you have to stop it (with `Ctrl+C`), see [Running the recovery again](#running-the-recovery-again) before starting it again.
 
@@ -159,9 +159,7 @@ Alternatively, specify the backup file path with the `-b` option:
 
 For Alby Hub’s LDK channels opened or spliced with v2 keys (verified in v1.21.2), the recovery phrase can find funds **after the peer force-closes**. It cannot list or reopen channels. If a channel is still open and isn’t in your backup, ask its peer to force-close it.
 
-- `--seed-only` scans without a backup. `--scan-seed` adds a scan to backup recovery. Both use `--esplora-server`; use a trusted server because it can link the addresses you scan.
-- `--scan-interval <seconds>` repeats the scan. `--scan-start` and `--scan-count` restrict the key range; by default the tool checks all 1,000 indices.
-- Scanning alone does not move funds. Use `--sweep-to <your-address> --fee-rate <sat/vB>` to review a sweep. Confirm the displayed transaction ID to broadcast it, or pass `--approve-sweep <reviewed-txid>` for unattended use.
+With no backup, the tool asks whether to continue using only the phrase. Pass `--seed-only` to skip this question in a non-interactive run. Confirmed payouts are swept back to your Hub wallet. Use a trusted Esplora server: it can link the addresses being scanned.
 
 ## While Running the Tool
 
@@ -255,4 +253,4 @@ Reach out to our support at <https://getalby.com/help> , here to assist! 😊
 
 You can test the tool on Mutinynet with the following command (in a new, empty folder): `./hub-recovery-linux-x86_64  -n signet --esplora-server https://mutinynet.com/api`
 
-See [AGENTS.md](AGENTS.md) for the end-to-end test on Mutinynet. For its unattended SCB recovery command, add `--confirm-force-close` only after verifying the intended test channels. The corresponding completion message is now `Backup recovery finished`.
+See [AGENTS.md](AGENTS.md) for a complete end-to-end test on Mutinynet.

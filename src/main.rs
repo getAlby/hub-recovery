@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::mpsc;
@@ -17,7 +17,7 @@ use ldk_node::bitcoin::Network;
 use ldk_node::lightning::ln::msgs::SocketAddress;
 use log::{error, info, LevelFilter};
 use log4rs::append::file::FileAppender;
-use log4rs::config::{Appender, Config, Root};
+use log4rs::config::{Appender, Config, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use url::Url;
 
@@ -54,41 +54,9 @@ struct Args {
     #[arg(short = 'b', long)]
     backup_file: Option<String>,
 
-    /// Scan without a backup. Never starts an LDK node or connects to peers.
-    #[arg(long, conflicts_with_all = ["backup_file", "peer_addresses", "confirm_force_close", "scan_seed"])]
+    /// Scan and sweep eligible confirmed payouts to your Hub wallet without contacting peers.
+    #[arg(long, conflicts_with_all = ["backup_file", "peer_addresses"])]
     seed_only: bool,
-
-    /// Scan after LDK finishes, or when only unreached peers are holding up recovery.
-    #[arg(long)]
-    scan_seed: bool,
-
-    /// Confirm irreversible peer force-close requests for the listed backup channels.
-    #[arg(long)]
-    confirm_force_close: bool,
-
-    /// First seed-derived static payment key index to inspect (inclusive).
-    #[arg(long, default_value_t = 0)]
-    scan_start: u32,
-
-    /// Number of consecutive indices per scan.
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
-    scan_count: u32,
-
-    /// Repeat the same scan until Ctrl-C, waiting this many seconds between passes.
-    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
-    scan_interval: Option<u64>,
-
-    /// Prepare a sweep to this wallet address; no broadcast without exact transaction approval.
-    #[arg(long, requires = "fee_rate")]
-    sweep_to: Option<bitcoin::Address<bitcoin::address::NetworkUnchecked>>,
-
-    /// Fee in sat/vB for the seed sweep.
-    #[arg(long, requires = "sweep_to", value_parser = clap::value_parser!(u64).range(1..))]
-    fee_rate: Option<u64>,
-
-    /// Authorize only the seed sweep with this exact reviewed transaction ID.
-    #[arg(long, requires = "sweep_to")]
-    approve_sweep: Option<bitcoin::Txid>,
 
     /// LDK network.
     #[arg(short = 'n', long, default_value = "bitcoin")]
@@ -119,6 +87,17 @@ fn setup_logging(verbosity: u8, dir: &Path) -> Result<()> {
         _ => LevelFilter::Trace,
     };
 
+    // Wallet diagnostics are private too, not just the machine-readable report.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(dir.join(LOG_FILE))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     let logfile = FileAppender::builder()
         .encoder(Box::new(PatternEncoder::new(
             "[{d(%Y-%m-%dT%H:%M:%S%.3f%z)} {l} {t}] {m}{n}",
@@ -128,6 +107,11 @@ fn setup_logging(verbosity: u8, dir: &Path) -> Result<()> {
 
     let config = Config::builder()
         .appender(Appender::builder().build("logfile", Box::new(logfile)))
+        // HTTP traces can expose all derived addresses, even for an empty scan.
+        .logger(Logger::builder().build("reqwest", LevelFilter::Warn))
+        .logger(Logger::builder().build("hyper", LevelFilter::Warn))
+        .logger(Logger::builder().build("hyper_util", LevelFilter::Warn))
+        .logger(Logger::builder().build("h2", LevelFilter::Warn))
         .build(Root::builder().appender("logfile").build(level))
         .context("failed to create log configuration")?;
 
@@ -224,7 +208,7 @@ fn get_scb_path<P: AsRef<Path>>(dir: P, arg: Option<&str>) -> Result<Option<Path
             if let Some(d) = detected_default {
                 break Ok(Some(dir.join(d)));
             } else {
-                println!("Without a backup, only payouts from eligible peer-closed channels (v2 keys) can be found. This will not connect to peers or request closures. The configured Esplora server can link the scanned addresses.");
+                println!("Without a backup, only payouts from eligible peer-closed channels (v2 keys) can be found. Confirmed economical payouts will be swept to your restored Hub wallet. This will not connect to peers or request closures. The configured Esplora server can link the scanned addresses.");
                 anyhow::ensure!(
                     prompt(
                         "Type SCAN to use only your recovery phrase, or press Enter to cancel:"
@@ -241,7 +225,10 @@ fn get_scb_path<P: AsRef<Path>>(dir: P, arg: Option<&str>) -> Result<Option<Path
         } else if dir.join(&p).try_exists()? {
             break Ok(Some(dir.join(&p)));
         } else {
-            println!("File {} not found, please try again", p);
+            anyhow::bail!(
+                "static channel backup not found: {} (not falling back to seed-only)",
+                p
+            );
         }
     }
 }
@@ -253,27 +240,9 @@ fn record(report: &mut File, event: Value) -> Result<()> {
     Ok(())
 }
 
-fn sweep_destination(args: &Args, scanning: bool) -> Result<Option<bitcoin::Address>> {
-    anyhow::ensure!(
-        scanning
-            || (args.scan_interval.is_none()
-                && args.sweep_to.is_none()
-                && args.scan_start == 0
-                && args.scan_count == 1000),
-        "scan options require --seed-only or --scan-seed"
-    );
-    anyhow::ensure!(
-        u64::from(args.scan_start) + u64::from(args.scan_count) <= 1000,
-        "scan range exceeds channel index limit"
-    );
-    args.sweep_to
-        .clone()
-        .map(|addr| addr.require_network(args.ldk_network))
-        .transpose()
-        .context("sweep destination does not match selected network")
-}
-
 fn run(args: &Args, dir: &Path) -> Result<()> {
+    // Reject unsafe transport before LDK or the scanner can contact it.
+    seed_scan::validate_endpoint(&args.esplora_server)?;
     let overrides = parse_peer_address_overrides(&args.peer_addresses)?;
     println!("Stop Alby Hub, and keep it stopped until recovery exits. Never share your recovery phrase with a peer.");
     let mnemonic = match &args.seed {
@@ -287,10 +256,8 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
     } else {
         get_scb_path(dir, args.backup_file.as_deref())?
     };
-    let scanning = path.is_none() || args.scan_seed;
-    let destination = sweep_destination(args, scanning)?;
     anyhow::ensure!(
-        path.is_some() || (overrides.is_empty() && !args.confirm_force_close),
+        path.is_some() || overrides.is_empty(),
         "peer options require a static channel backup"
     );
     let backup = if let Some(path) = path {
@@ -322,10 +289,7 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
         for ch in &scb.channels {
             println!("  channel {} — peer {}", ch.channel_id, ch.peer_id);
         }
-        println!("This authorizes contacting the listed peers, not selective closure: a peer may close other channels it has with this node ID.");
-        if !args.confirm_force_close && prompt("Type FORCE CLOSE to contact these peers and request closure, or press Enter to cancel:")? != "FORCE CLOSE" {
-            anyhow::bail!("force-close requests not authorized; no node was started");
-        }
+        println!("A contacted peer may close other channels it has with this node ID.");
         Some(scb)
     } else {
         None
@@ -353,9 +317,11 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
         let _ = tx.send(());
     })
     .context("installing Ctrl-C handler")?;
+    let mut backup_complete = false;
     if let Some(scb) = backup {
         match recover_backup(args, dir, &mnemonic, scb, overrides, &mut report, &rx) {
-            Ok(BackupOutcome::Complete | BackupOutcome::WaitingForOfflinePeer) => {}
+            Ok(BackupOutcome::Complete) => backup_complete = true,
+            Ok(BackupOutcome::WaitingForOfflinePeer) => {}
             Ok(BackupOutcome::Interrupted) => return Ok(()),
             Err(e) => {
                 let _ = record(
@@ -366,17 +332,18 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
             }
         }
     }
-    if scanning {
-        if let Err(e) = scan_passes(args, &mnemonic, destination.as_ref(), &mut report, &rx) {
-            if e.is::<Cancelled>() {
-                return Ok(());
-            }
-            let _ = record(
-                &mut report,
-                json!({"event":"stage_failed", "stage":"seed_scan"}),
-            );
-            return Err(e);
+    if let Err(e) = scan_and_sweep(args, &mnemonic, &mut report, &rx) {
+        if e.is::<Cancelled>() {
+            return Ok(());
         }
+        let _ = record(
+            &mut report,
+            json!({"event":"stage_failed", "stage":"seed_scan"}),
+        );
+        return Err(e);
+    }
+    if backup_complete {
+        println!("Recovery completed successfully for monitored funds. Rerun in a fresh folder if more peer closures confirm later.");
     }
     Ok(())
 }
@@ -574,7 +541,7 @@ fn recover_backup(
                 );
                 break;
             }
-            if args.scan_seed && synced && !failed_peers.is_empty() {
+            if synced && !failed_peers.is_empty() {
                 let balances = node.list_balances();
                 if only_offline_channels_remain(
                     &balances,
@@ -651,47 +618,10 @@ fn check_stop(rx: &mpsc::Receiver<()>) -> Result<()> {
     }
 }
 
-fn cancellable_input(
-    rx: &mpsc::Receiver<()>,
-    read: impl FnOnce() -> Result<String> + Send + 'static,
-) -> Result<String> {
-    check_stop(rx)?;
-    let (tx, input) = mpsc::channel();
-    // stdin cannot be interrupted portably. Only detach a pending read when
-    // exiting the CLI; never start another prompt after cancellation.
-    thread::spawn(move || {
-        let _ = tx.send(read());
-    });
-    loop {
-        check_stop(rx)?;
-        match input.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => return line,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-fn sweep_approved(
-    txid: bitcoin::Txid,
-    approved: Option<bitcoin::Txid>,
-    ask: impl FnOnce() -> Result<String>,
-) -> Result<bool> {
-    if let Some(expected) = approved {
-        anyhow::ensure!(
-            expected == txid,
-            "sweep changed; review the new proposal before approving"
-        );
-        return Ok(true);
-    }
-    Ok(ask()? == txid.to_string())
-}
-
-fn propose_sweep(
+fn submit_sweep(
     scan: &seed_scan::Scan,
     dest: &bitcoin::Address,
     rate: u64,
-    approval: Option<bitcoin::Txid>,
     pass: u64,
     report: &mut File,
     rx: &mpsc::Receiver<()>,
@@ -713,124 +643,88 @@ fn propose_sweep(
     );
     record(
         report,
-        json!({"event":"sweep_proposed", "pass":pass, "txid":txid.to_string(), "destination":dest.to_string(), "net_sat":net, "fee_sat":plan.fee_sat, "inputs":plan.tx.input.iter().map(|i|i.previous_output.to_string()).collect::<Vec<_>>()}),
+        json!({"event":"sweep_proposed", "pass":pass, "txid":txid.to_string(), "destination":dest.to_string(), "fee_rate_sat_vb":rate, "net_sat":net, "fee_sat":plan.fee_sat, "inputs":plan.tx.input.iter().map(|i|i.previous_output.to_string()).collect::<Vec<_>>()}),
     )?;
-    let approved = sweep_approved(txid, approval, || {
-        if io::stdin().is_terminal() {
-            cancellable_input(rx, || {
-                prompt("Check the destination and fee. Type the full txid to broadcast, or press Enter to leave it unspent:")
-            })
-        } else {
-            Ok(String::new())
-        }
-    })?;
     check_stop(rx)?;
-    if approved {
-        let sent = scan.broadcast(&plan, || {
-            check_stop(rx)?;
-            // Preserve the intended txid even if the server accepts the transaction but its reply is lost.
-            record(
-                report,
-                json!({"event":"broadcast_attempt", "txid":txid.to_string()}),
-            )
-        })?;
-        anyhow::ensure!(
-            sent == txid,
-            "Esplora returned a different transaction ID; verify broadcast manually"
-        );
+    let sent = scan.broadcast(&plan, || {
+        check_stop(rx)?;
+        // Preserve the intended txid even if the server accepts the transaction but its reply is lost.
         record(
             report,
-            json!({"event":"broadcast_submitted", "txid":sent.to_string()}),
+            json!({"event":"broadcast_attempt", "txid":txid.to_string()}),
         )?;
-        println!("Submitted {sent}. Verify confirmation in your destination wallet.");
-    } else {
-        println!("Sweep not broadcast.");
-    }
+        check_stop(rx)
+    })?;
+    anyhow::ensure!(
+        sent == txid,
+        "Esplora returned a different transaction ID; verify broadcast manually"
+    );
+    record(
+        report,
+        json!({"event":"broadcast_submitted", "txid":sent.to_string()}),
+    )?;
+    println!("Submitted {sent}. Verify confirmation in your destination wallet.");
     Ok(())
 }
 
 /// Scan only after the SCB node has stopped, never alongside its monitor sweeper.
-fn scan_passes(
+fn scan_and_sweep(
     args: &Args,
     mnemonic: &Mnemonic,
-    destination: Option<&bitcoin::Address>,
     report: &mut File,
     rx: &mpsc::Receiver<()>,
 ) -> Result<()> {
     println!("Seed scan cannot find open channels or make unknown peers close. Ask each missing peer or LSP to force-close using their latest state, then scan again after confirmation.");
     println!("The configured Esplora server can associate all queried addresses with this recovery. Prefer your own server.");
-    let mut pass = 0u64;
-    loop {
-        if rx.try_recv().is_ok() {
-            break;
-        }
-        pass += 1;
+    check_stop(rx)?;
+    let pass = 1;
+    let count = u32::from(ldk_node::lightning::sign::STATIC_PAYMENT_KEY_COUNT);
+    println!("Scanning all {count} key indices. Eligible confirmed payouts will be swept to the on-chain wallet restored by this phrase.");
+    record(
+        report,
+        json!({"event":"scan_started", "pass":pass, "start":0, "count":count}),
+    )?;
+    let scan = seed_scan::discover(
+        mnemonic,
+        args.ldk_network,
+        &args.esplora_server,
+        0,
+        count,
+        || check_stop(rx),
+    );
+    check_stop(rx)?;
+    let scan = scan?;
+    for output in scan.outputs() {
         println!(
-            "Seed scan pass {pass}: indices {} through {} ...",
-            args.scan_start,
-            args.scan_start + args.scan_count - 1
+            "  {}: {} sats, index {}, {}, {}",
+            output.outpoint,
+            output.value_sat,
+            output.index,
+            output.kind,
+            if output.confirmed {
+                "confirmed"
+            } else {
+                "unconfirmed"
+            }
         );
         record(
             report,
-            json!({"event":"scan_started", "pass":pass, "start":args.scan_start, "count":args.scan_count}),
+            json!({"event":"seed_output", "pass":pass, "outpoint":output.outpoint.to_string(), "value_sat":output.value_sat, "index":output.index, "kind":output.kind, "confirmed":output.confirmed}),
         )?;
-        let scan = seed_scan::discover(
-            mnemonic,
-            args.ldk_network,
-            &args.esplora_server,
-            args.scan_start,
-            args.scan_count,
-            || check_stop(rx),
-        );
+    }
+    println!(
+        "{} matching unspent output(s) in this range. This is not a count of lost channels.",
+        scan.outputs().len()
+    );
+    record(
+        report,
+        json!({"event":"scan_finished", "pass":pass, "matching_outputs":scan.outputs().len()}),
+    )?;
+    if scan.outputs().iter().any(|o| o.confirmed) {
         check_stop(rx)?;
-        let scan = scan?;
-        for output in scan.outputs() {
-            println!(
-                "  {}: {} sats, index {}, {}, {}",
-                output.outpoint,
-                output.value_sat,
-                output.index,
-                output.kind,
-                if output.confirmed {
-                    "confirmed"
-                } else {
-                    "unconfirmed"
-                }
-            );
-            record(
-                report,
-                json!({"event":"seed_output", "pass":pass, "outpoint":output.outpoint.to_string(), "value_sat":output.value_sat, "index":output.index, "kind":output.kind, "confirmed":output.confirmed}),
-            )?;
-        }
-        println!(
-            "{} matching unspent output(s) in this range. This is not a count of lost channels.",
-            scan.outputs().len()
-        );
-        record(
-            report,
-            json!({"event":"scan_finished", "pass":pass, "matching_outputs":scan.outputs().len()}),
-        )?;
-        if let (Some(dest), Some(rate)) = (destination, args.fee_rate) {
-            if scan.outputs().iter().any(|o| o.confirmed) {
-                match propose_sweep(&scan, dest, rate, args.approve_sweep, pass, report, rx) {
-                    Err(e) if args.scan_interval.is_some() && e.is::<seed_scan::StaleInput>() => {
-                        eprintln!("{e}")
-                    }
-                    result => result?,
-                }
-            }
-        }
-        match args.scan_interval {
-            Some(seconds) => {
-                println!("Next pass in {seconds} seconds; Ctrl-C to stop.");
-                if rx.recv_timeout(Duration::from_secs(seconds))
-                    != Err(mpsc::RecvTimeoutError::Timeout)
-                {
-                    break;
-                }
-            }
-            None => break,
-        }
+        let destination = seed_scan::hub_receive_address(mnemonic, args.ldk_network)?;
+        let rate = scan.fee_rate()?;
+        submit_sweep(&scan, &destination, rate, pass, report, rx)?;
     }
     Ok(())
 }
@@ -916,21 +810,6 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn blocked_approval_is_cancelled_without_input() {
-        let (stop, rx) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
-        let err = cancellable_input(&rx, move || {
-            stop.send(()).unwrap();
-            // Fail rather than hang if the cancellation path regresses.
-            let _ = blocked.recv_timeout(Duration::from_secs(3));
-            Ok("not approved".into())
-        })
-        .unwrap_err();
-        assert!(err.is::<Cancelled>());
-        release.send(()).unwrap();
-    }
-
     use super::*;
 
     const NODE_ID: &str = "037e702144c4fa485d42f0f69864e943605823763866cf4bf619d2d2cf2eda420b";
@@ -979,19 +858,6 @@ mod tests {
         );
         assert!(!only_offline_channels_remain(&balances, 100, &offline));
         assert!(only_offline_channels_remain(&balances, 120, &offline));
-    }
-
-    #[test]
-    fn sweep_requires_exact_proposal() {
-        use bitcoin::hashes::Hash;
-        let txid = bitcoin::Txid::from_byte_array([1; 32]);
-        let other = bitcoin::Txid::from_byte_array([2; 32]);
-        assert!(sweep_approved(txid, Some(other), || panic!("must not reprompt")).is_err());
-        assert!(sweep_approved(txid, Some(txid), || panic!("unexpected prompt")).unwrap());
-        for input in ["", "yes", "FORCE CLOSE", &other.to_string()] {
-            assert!(!sweep_approved(txid, None, || Ok(input.into())).unwrap());
-        }
-        assert!(sweep_approved(txid, None, || Ok(txid.to_string())).unwrap());
     }
 
     #[test]

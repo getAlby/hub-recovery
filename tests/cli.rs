@@ -45,9 +45,6 @@ impl Folder {
         child.stdin.take().unwrap().write_all(input).unwrap();
         child.wait_with_output().unwrap()
     }
-    fn backup(&self) {
-        fs::write(self.0.join("scb"), serde_json::json!({"node_id":NODE,"channels":[{"channel_id":"test-channel","peer_id":NODE,"funding_tx_id":"test-funding","peer_socket_address":"127.0.0.1:1"}],"monitors":[{"key":"test","value":"00"}]}).to_string()).unwrap();
-    }
 }
 impl Drop for Folder {
     fn drop(&mut self) {
@@ -58,12 +55,7 @@ impl Drop for Folder {
 #[test]
 fn missing_backup_requires_separate_phrase_scan_consent() {
     let folder = Folder::new();
-    let args = [
-        "--scan-count",
-        "1",
-        "--esplora-server",
-        "http://127.0.0.1:0",
-    ];
+    let args = ["--esplora-server", "http://127.0.0.1:0"];
     for input in [b"\n\n".as_slice(), b"\nFORCE CLOSE\n"] {
         let result = folder.input(&args, input);
         assert!(!result.status.success());
@@ -87,22 +79,34 @@ fn broken_default_backup_is_not_an_absent_backup() {
     assert!(!folder.0.join("hub-recovery-report.jsonl").exists());
 }
 #[test]
-fn confirmation_precedes_node_and_report_creation() {
+fn only_seed_only_is_added_to_original_help() {
     let folder = Folder::new();
-    folder.backup();
-    let result = folder.run(&["-b", "scb", "--scan-seed"]);
-    assert!(!result.status.success());
-    let text = String::from_utf8(result.stdout).unwrap();
-    assert!(
-        text.contains(NODE) && text.contains("test-channel") && text.contains("Type FORCE CLOSE")
+    let help = folder.run(&["--help"]);
+    let help = String::from_utf8(help.stdout).unwrap();
+    let flags: std::collections::BTreeSet<_> = help
+        .split_whitespace()
+        .filter(|w| w.starts_with("--"))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            "--seed",
+            "--backup-file",
+            "--seed-only",
+            "--ldk-network",
+            "--esplora-server",
+            "--peer-address",
+            "--use-workdir",
+            "--help"
+        ]
+        .into_iter()
+        .collect()
     );
-    assert!(!folder.0.join("ldk_data").exists());
-    assert!(!folder.0.join("hub-recovery-report.jsonl").exists());
 }
 #[test]
 fn invalid_backup_no_fallback_and_seed_only_rejects_peer_flags() {
     let folder = Folder::new();
-    let result = folder.run(&["-b", "missing", "--scan-seed"]);
+    let result = folder.run(&["-b", "missing"]);
     assert!(!result.status.success());
     assert!(String::from_utf8(result.stderr)
         .unwrap()
@@ -141,8 +145,6 @@ fn ctrl_c_during_discovery_does_not_publish_a_partial_pass() {
             "-s",
             WORDS,
             "--seed-only",
-            "--scan-count",
-            "5",
             "--esplora-server",
             &endpoint,
         ])
@@ -198,127 +200,10 @@ fn ctrl_c_during_discovery_does_not_publish_a_partial_pass() {
 }
 
 #[test]
-fn interval_discards_stale_inputs_and_proposes_only_remaining_funds() {
-    use bitcoin::{
-        absolute, consensus, transaction, Address, Amount, Network, OutPoint, Transaction, TxIn,
-        TxOut,
-    };
+fn failed_seed_scan_queries_only_esplora_and_preserves_partial_report() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let server = thread::spawn(move || {
-        let mut pass = 0;
-        let mut funding = std::collections::HashMap::new();
-        for conn in listener.incoming() {
-            let mut conn = conn.unwrap();
-            let mut request = String::new();
-            BufReader::new(&conn).read_line(&mut request).unwrap();
-            assert!(request.starts_with("GET "), "unexpected broadcast");
-            let path: Vec<_> = request
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .trim_start_matches('/')
-                .split('/')
-                .collect();
-            let mut status = "200 OK";
-            let body = match path.as_slice() {
-                ["block-height", "0"] => {
-                    pass += 1;
-                    if pass == 3 {
-                        status = "503 Unavailable";
-                    }
-                    bitcoin::blockdata::constants::genesis_block(Network::Bitcoin)
-                        .block_hash()
-                        .to_string()
-                        .into_bytes()
-                }
-                ["address", address, "utxo"] => {
-                    let script = address
-                        .parse::<Address<_>>()
-                        .unwrap()
-                        .require_network(Network::Bitcoin)
-                        .unwrap()
-                        .script_pubkey();
-                    if pass == 2 && script.is_p2wsh() {
-                        b"[]".to_vec()
-                    } else {
-                        let tx = Transaction {
-                            version: transaction::Version::TWO,
-                            lock_time: absolute::LockTime::ZERO,
-                            input: vec![TxIn {
-                                previous_output: OutPoint {
-                                    vout: 0,
-                                    ..OutPoint::null()
-                                },
-                                ..Default::default()
-                            }],
-                            output: vec![TxOut {
-                                value: Amount::from_sat(50_000),
-                                script_pubkey: script,
-                            }],
-                        };
-                        let id = tx.compute_txid().to_string();
-                        funding.insert(id.clone(), tx);
-                        serde_json::to_vec(&serde_json::json!([{"txid":id,"vout":0,"value":50000,"status":{"confirmed":true}}])).unwrap()
-                    }
-                }
-                ["tx", id, "raw"] => consensus::serialize(&funding[*id]),
-                ["tx", _, "status"] => br#"{"confirmed":true}"#.to_vec(),
-                ["tx", id, "outspend", "0"] => serde_json::to_vec(
-                    &serde_json::json!({"spent":funding[*id].output[0].script_pubkey.is_p2wsh()}),
-                )
-                .unwrap(),
-                _ => panic!("unexpected path: {path:?}"),
-            };
-            write!(
-                conn,
-                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            )
-            .unwrap();
-            conn.write_all(&body).unwrap();
-            if pass == 3 {
-                break;
-            }
-        }
-    });
-    let folder = Folder::new();
-    let result = folder.run(&[
-        "--seed-only",
-        "--scan-count",
-        "1",
-        "--scan-interval",
-        "1",
-        "--esplora-server",
-        &endpoint,
-        "--sweep-to",
-        "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
-        "--fee-rate",
-        "2",
-    ]);
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        !result.status.success() && stderr.contains("503"),
-        "{stderr}"
-    );
-    server.join().unwrap();
-    let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
-    let proposals: Vec<serde_json::Value> = report
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .filter(|r: &serde_json::Value| r["event"] == "sweep_proposed")
-        .collect();
-    assert_eq!(proposals.len(), 1);
-    assert_eq!(proposals[0]["pass"], 2);
-    assert_eq!(proposals[0]["inputs"].as_array().unwrap().len(), 1);
-    assert!(!report.contains("broadcast_attempt"));
-}
-
-#[test]
-fn repeated_seed_scan_queries_only_esplora_and_preserves_partial_report() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    // Fail the next pass explicitly: this must yield an error, not an empty successful scan.
+    // Fail partway through discovery: this must yield an error, not an empty successful scan.
     let server = thread::spawn(move || {
         let mut paths = Vec::new();
         for (i, conn) in listener.incoming().take(4).enumerate() {
@@ -342,20 +227,12 @@ fn repeated_seed_scan_queries_only_esplora_and_preserves_partial_report() {
         paths
     });
     let folder = Folder::new();
-    let result = folder.run(&[
-        "--seed-only",
-        "--scan-count",
-        "1",
-        "--scan-interval",
-        "1",
-        "--esplora-server",
-        &endpoint,
-    ]);
+    let result = folder.run(&["--seed-only", "--esplora-server", &endpoint]);
     assert!(!result.status.success());
     assert!(String::from_utf8(result.stderr).unwrap().contains("503"));
     let paths = server.join().unwrap();
-    assert!(paths[0].starts_with("GET /block-height/0 ") && paths[3] == paths[0]);
-    assert!(paths[1..3]
+    assert!(paths[0].starts_with("GET /block-height/0 "));
+    assert!(paths[1..]
         .iter()
         .all(|path| path.starts_with("GET /address/") && path.contains("/utxo ")));
     assert!(!folder.0.join("ldk_data").exists());
@@ -368,14 +245,167 @@ fn repeated_seed_scan_queries_only_esplora_and_preserves_partial_report() {
         .collect();
     assert_eq!(
         rows.iter().filter(|r| r["event"] == "scan_started").count(),
-        2
+        1
     );
     assert_eq!(
         rows.iter()
             .filter(|r| r["event"] == "scan_finished")
             .count(),
-        1
+        0
     );
     assert!(!folder.run(&["--seed-only"]).status.success());
     assert_eq!(fs::read_to_string(path).unwrap(), text);
+}
+
+// All HTTP interactions use a disposable loopback fixture; verify the bytes sent
+// by the CLI without borrowing its fee or wallet-derivation implementation.
+#[test]
+fn full_scan_sweeps_only_confirmed_payouts_to_first_hub_receive_address() {
+    use bitcoin::{
+        absolute, consensus, transaction, Address, Amount, Network, OutPoint, Transaction, TxIn,
+        TxOut,
+    };
+    use std::{collections::HashSet, io::Read};
+    let folder = Folder::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let words = format!("{}about", "abandon ".repeat(11)); // BIP84 test vector.
+    let server = thread::spawn(move || {
+        let mut queries = HashSet::new();
+        let mut funding = Vec::<Transaction>::new();
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut reader = BufReader::new(&conn);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut content_len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(len) = line.to_lowercase().strip_prefix("content-length:") {
+                    content_len = len.trim().parse().unwrap();
+                }
+            }
+            let path: Vec<_> = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .trim_start_matches('/')
+                .split('/')
+                .collect();
+            let post = request.starts_with("POST ");
+            let body = match path.as_slice() {
+                ["block-height", "0"] => {
+                    bitcoin::blockdata::constants::genesis_block(Network::Bitcoin)
+                        .block_hash()
+                        .to_string()
+                        .into_bytes()
+                }
+                ["address", address, "utxo"] => {
+                    assert!(queries.insert(address.to_string()));
+                    if queries.len() <= 2 {
+                        let script_pubkey = address
+                            .parse::<Address<_>>()
+                            .unwrap()
+                            .require_network(Network::Bitcoin)
+                            .unwrap()
+                            .script_pubkey();
+                        let tx = Transaction {
+                            version: transaction::Version::TWO,
+                            lock_time: absolute::LockTime::ZERO,
+                            input: vec![TxIn {
+                                previous_output: OutPoint {
+                                    vout: 0,
+                                    ..OutPoint::null()
+                                },
+                                ..Default::default()
+                            }],
+                            output: vec![TxOut {
+                                value: Amount::from_sat(50_000),
+                                script_pubkey,
+                            }],
+                        };
+                        let txid = tx.compute_txid();
+                        funding.push(tx);
+                        serde_json::to_vec(&serde_json::json!([{"txid":txid.to_string(), "vout":0,"value":50000,"status":{"confirmed":funding.len()==1}}])).unwrap()
+                    } else {
+                        b"[]".to_vec()
+                    }
+                }
+                ["tx", id, "raw"] => consensus::serialize(
+                    funding
+                        .iter()
+                        .find(|f| f.compute_txid().to_string() == *id)
+                        .unwrap(),
+                ),
+                ["fee-estimates"] => {
+                    assert_eq!(queries.len(), 2000);
+                    br#"{"6":1.8}"#.to_vec()
+                }
+                ["tx", id, "status"] => {
+                    assert_eq!(*id, funding[0].compute_txid().to_string());
+                    br#"{"confirmed":true}"#.to_vec()
+                }
+                ["tx", _, "outspend", "0"] => br#"{"spent":false}"#.to_vec(),
+                ["tx"] if post => {
+                    let mut raw = vec![0; content_len];
+                    reader.read_exact(&mut raw).unwrap();
+                    let tx: Transaction =
+                        consensus::deserialize(&hex::decode(raw).unwrap()).unwrap();
+                    assert_eq!(tx.input.len(), 1);
+                    assert_eq!(
+                        tx.input[0].previous_output,
+                        OutPoint::new(funding[0].compute_txid(), 0)
+                    );
+                    assert_eq!(tx.output.len(), 1);
+                    assert_eq!(
+                        Address::from_script(&tx.output[0].script_pubkey, Network::Bitcoin)
+                            .unwrap()
+                            .to_string(),
+                        "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+                    );
+                    let fee = 50_000 - tx.output[0].value.to_sat();
+                    assert!((2 * tx.vsize() as u64..=2 * tx.vsize() as u64 + 4).contains(&fee));
+                    tx.compute_txid().to_string().into_bytes()
+                }
+                _ => panic!("unexpected endpoint {path:?}"),
+            };
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            conn.write_all(&body).unwrap();
+            if post {
+                return;
+            }
+        }
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_hub-recovery"))
+        .current_dir(&folder.0)
+        .args([
+            "--use-workdir",
+            "--seed-only",
+            "-s",
+            &words,
+            "--esplora-server",
+            &endpoint,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
+    assert!(report.contains("broadcast_submitted") && report.contains("\"fee_rate_sat_vb\":2"));
+    assert!(!report.contains(&words));
+    assert!(!folder.0.join("ldk_data").exists());
+    server.join().unwrap();
 }

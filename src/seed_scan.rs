@@ -29,6 +29,27 @@ impl std::fmt::Display for StaleInput {
     }
 }
 
+pub fn validate_endpoint(url: &Url) -> Result<()> {
+    let local = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(n)) => n == "localhost",
+        None => false,
+    };
+    ensure!(
+        url.scheme() == "https" || (local && url.scheme() == "http"),
+        "use HTTPS or a loopback HTTP Esplora endpoint"
+    );
+    ensure!(
+        url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "use an Esplora base URL without credentials, query, or fragment"
+    );
+    Ok(())
+}
+
 struct Backend {
     runtime: tokio::runtime::Runtime,
     client: Client,
@@ -36,23 +57,7 @@ struct Backend {
 }
 impl Backend {
     fn new(url: &Url) -> Result<Self> {
-        let local = match url.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            Some(url::Host::Domain(n)) => n == "localhost",
-            None => false,
-        };
-        ensure!(
-            url.scheme() == "https" || (local && url.scheme() == "http"),
-            "use HTTPS or a loopback HTTP Esplora endpoint"
-        );
-        ensure!(
-            url.query().is_none()
-                && url.fragment().is_none()
-                && url.username().is_empty()
-                && url.password().is_none(),
-            "use an Esplora base URL without credentials, query, or fragment"
-        );
+        validate_endpoint(url)?;
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -252,7 +257,7 @@ pub fn discover(
                 ensure!(seen.insert(outpoint), "duplicate Esplora outpoint");
                 ensure!(
                     seen.len() <= 10_000,
-                    "too many matching outputs; narrow scan range"
+                    "too many matching outputs to safely process"
                 );
                 check_stop()?;
                 let raw =
@@ -286,7 +291,50 @@ pub fn discover(
     })
 }
 
+// ldk-node's on-chain wallet uses the mnemonic master directly, NOT the
+// re-rooted LDK channel key. External address zero is in every fresh restore.
+pub fn hub_receive_address(mnemonic: &Mnemonic, network: Network) -> Result<Address> {
+    let seed = Zeroizing::new(mnemonic.to_seed(""));
+    let secp = Secp256k1::new();
+    let mut master = Xpriv::new_master(network, seed.as_ref())?;
+    let coin = if network == Network::Bitcoin { 0 } else { 1 };
+    let path = [
+        ChildNumber::from_hardened_idx(84)?,
+        ChildNumber::from_hardened_idx(coin)?,
+        ChildNumber::from_hardened_idx(0)?,
+        ChildNumber::from_normal_idx(0)?,
+        ChildNumber::from_normal_idx(0)?,
+    ];
+    let derived = master.derive_priv(&secp, &path);
+    master.private_key.non_secure_erase();
+    let mut child = derived?;
+    let key = CompressedPublicKey(child.private_key.public_key(&secp));
+    child.private_key.non_secure_erase();
+    Ok(Address::p2wpkh(&key, network))
+}
+
 impl Scan {
+    // Never consult another service with recovery data. Refuse an unavailable
+    // or excessive estimate instead of allowing an unbounded automatic spend.
+    pub fn fee_rate(&self) -> Result<u64> {
+        let estimates: std::collections::BTreeMap<u16, f64> =
+            self.backend.json("/fee-estimates")?;
+        let rate = match estimates.get(&6) {
+            Some(rate) => *rate,
+            // An isolated regression chain commonly has no estimator history.
+            None if estimates.is_empty() && self.network == Network::Regtest => {
+                println!("Regtest has no fee history; using 1 sat/vB.");
+                1.0
+            }
+            None => anyhow::bail!("no six-block fee estimate available; funds not swept"),
+        };
+        ensure!(
+            rate.is_finite() && rate > 0.0 && rate <= 100.0,
+            "fee estimate outside safe range (maximum 100 sat/vB); funds not swept"
+        );
+        Ok(rate.ceil() as u64)
+    }
+
     pub fn outputs(&self) -> &[Found] {
         &self.found
     }
@@ -410,11 +458,15 @@ fn sign(inputs: &[&Found], destination: &Address, rate: u64) -> Result<Plan> {
     };
     ensure!(
         tx.weight().to_wu() <= 400_000,
-        "sweep exceeds standard transaction weight; narrow scan range"
+        "sweep exceeds standard transaction weight; not broadcasting"
     );
     let fee_sat = (tx.vsize() as u64)
         .checked_mul(rate)
         .context("fee overflow")?;
+    ensure!(
+        fee_sat <= total / 10,
+        "estimated sweep fee exceeds 10% of selected funds; not broadcasting"
+    );
     let value = Amount::from_sat(
         total
             .checked_sub(fee_sat)
@@ -569,7 +621,7 @@ mod tests {
 
     #[test]
     fn dust_inputs_do_not_consume_other_payouts() {
-        let found = [sampled(1, false, 5_000), sampled(2, true, 330)];
+        let found = [sampled(1, false, 50_000), sampled(2, true, 330)];
         let dest = Address::from_script(&found[0].key.scripts()[0], Network::Regtest).unwrap();
         let both = sign(&[&found[0], &found[1]], &dest, 10).unwrap();
         let selected = economic_inputs(&found, 10).unwrap();
