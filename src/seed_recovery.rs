@@ -1,7 +1,8 @@
 //! Recovery without a static channel backup file: optionally ask peers to
 //! force-close, then scan for and sweep the payouts with the recovery phrase.
 //!
-//! Nothing here runs when a backup file is used; see `recover_backup` in `main.rs`.
+//! Nothing here runs when a backup file is used; see
+//! `recover_from_backup_file` in `main.rs`.
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -86,7 +87,7 @@ pub fn prompt_peer_addresses() -> Result<HashMap<PublicKey, SocketAddress>> {
 
 /// Runs the recovery without a backup file. `peers` may be empty, in which case
 /// only channels that are already closed are found.
-pub fn run(
+pub fn recover_from_seed(
     args: &Args,
     dir: &Path,
     mnemonic: &Mnemonic,

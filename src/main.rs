@@ -270,11 +270,11 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
     } else {
         get_scb_path(dir, args.backup_file.as_deref())?
     };
-    // Without a backup, the peers to contact can only come from the user.
+    // Without a backup file, the peers to contact can only come from the user.
     if path.is_none() && overrides.is_empty() && !args.seed_only {
         overrides = seed_recovery::prompt_peer_addresses()?;
     }
-    let backup = if let Some(path) = path {
+    let scb = if let Some(path) = path {
         let scb = scb::load_scb_guess_type(path, &mnemonic)
             .context("failed to load static channel backup (not falling back to seed-only)")?;
         anyhow::ensure!(
@@ -324,7 +324,7 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
     );
     record(
         &mut report,
-        json!({"event":"start", "network":args.ldk_network.to_string(), "backup":backup.is_some(), "node_id":node_id.to_string()}),
+        json!({"event":"start", "network":args.ldk_network.to_string(), "backup":scb.is_some(), "node_id":node_id.to_string()}),
     )?;
     let (tx, rx) = mpsc::channel();
     ctrlc::set_handler(move || {
@@ -333,15 +333,22 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
     .context("installing Ctrl-C handler")?;
     // The two recoveries are separate: a backup file is taken to hold all
     // channels, so no phrase scan follows it. Run again without one to scan.
-    let Some(scb) = backup else {
-        return seed_recovery::run(args, dir, &mnemonic, &overrides, &mut report, &rx);
+    let Some(scb) = scb else {
+        return seed_recovery::recover_from_seed(
+            args,
+            dir,
+            &mnemonic,
+            &overrides,
+            &mut report,
+            &rx,
+        );
     };
-    match recover_backup(args, dir, &mnemonic, scb, overrides, &mut report, &rx) {
-        Ok(BackupOutcome::Complete) => {
+    match recover_from_backup_file(args, dir, &mnemonic, scb, overrides, &mut report, &rx) {
+        Ok(BackupFileOutcome::Complete) => {
             println!("Recovery completed successfully. If you had channels that are not in this backup file, run again in a new folder without a backup file.");
             Ok(())
         }
-        Ok(BackupOutcome::WaitingForOfflinePeer | BackupOutcome::Interrupted) => Ok(()),
+        Ok(BackupFileOutcome::WaitingForOfflinePeer | BackupFileOutcome::Interrupted) => Ok(()),
         Err(e) => {
             let _ = record(
                 &mut report,
@@ -353,13 +360,13 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BackupOutcome {
+enum BackupFileOutcome {
     Complete,
     WaitingForOfflinePeer,
     Interrupted,
 }
 
-fn recover_backup(
+fn recover_from_backup_file(
     args: &Args,
     dir: &Path,
     mnemonic: &Mnemonic,
@@ -367,7 +374,7 @@ fn recover_backup(
     peer_address_overrides: HashMap<PublicKey, SocketAddress>,
     report: &mut File,
     rx: &mpsc::Receiver<()>,
-) -> Result<BackupOutcome> {
+) -> Result<BackupFileOutcome> {
     let mut state = State::default();
     for ch in &scb.channels {
         record(
@@ -521,7 +528,7 @@ fn recover_backup(
     println!("Waiting for channel recovery to complete. This may take a while...");
     println!("You can stop this program by pressing Ctrl-C.");
     println!("To run the recovery again later, see: {}", RERUN_DOCS_URL);
-    let mut outcome = BackupOutcome::Interrupted;
+    let mut outcome = BackupFileOutcome::Interrupted;
 
     let explorer_tx_base =
         balance::explorer_tx_base(args.ldk_network, args.esplora_server.as_str());
@@ -540,7 +547,7 @@ fn recover_backup(
                 && synced
             {
                 info!("no more pending funds, stopping the node");
-                outcome = BackupOutcome::Complete;
+                outcome = BackupFileOutcome::Complete;
                 println!("Recovery from the backup file finished: LDK reports no pending monitored funds. This does not account for channels missing from the backup file.");
                 println!(
                     "Your on-chain wallet now holds {} spendable sats.",
@@ -556,7 +563,7 @@ fn recover_backup(
                     &failed_peers,
                 ) {
                     println!("Recovery from the backup file is incomplete: only channels awaiting an unreached peer's close remain. For unresolved channels, contact the peer and run the recovery again in a fresh folder after closure.");
-                    outcome = BackupOutcome::WaitingForOfflinePeer;
+                    outcome = BackupFileOutcome::WaitingForOfflinePeer;
                     break;
                 }
             }
@@ -593,7 +600,7 @@ fn recover_backup(
     node.stop().context("failed to stop LDK node")?;
     record(
         report,
-        json!({"event":"backup_finished", "no_pending_monitored_funds":outcome == BackupOutcome::Complete, "wallet_spendable_sat":node.list_balances().spendable_onchain_balance_sats}),
+        json!({"event":"backup_finished", "no_pending_monitored_funds":outcome == BackupFileOutcome::Complete, "wallet_spendable_sat":node.list_balances().spendable_onchain_balance_sats}),
     )?;
     Ok(outcome)
 }
