@@ -19,8 +19,8 @@ def main():
         p=subprocess.run(opts+args,input=wrong,cwd=d,capture_output=True,timeout=180)
         report=d/'hub-recovery-report.jsonl'
         if name=='wrong-scb':
-            assert p.returncode!=0 and not report.exists() and not (d/'ldk').exists()
-            assert b'backup' in p.stdout.lower()+p.stderr.lower()
+            assert p.returncode!=0 and not report.exists() and not (d/'ldk_data').exists()
+            assert b'recovery phrase does not match backup node ID' in p.stdout+p.stderr
             h.event('wrong-SCB-phrase-rejected',exit_code=p.returncode,report_created=False)
         else:
             assert p.returncode==0

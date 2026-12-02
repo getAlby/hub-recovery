@@ -13,8 +13,13 @@ def main():
     assert result['no_pending_monitored_funds']
     node_id=next(e['node_id'] for e in events if e['event']=='start')
     # The recovery process must be fully stopped, not just done printing its report.
-    if any((p/'comm').read_text().strip()=='hub-recovery' for p in Path('/proc').glob('[0-9]*') if (p/'comm').exists()):
-        raise RuntimeError('stop all hub-recovery processes before restoring')
+    for p in Path('/proc').glob('[0-9]*'):
+        try:
+            name = (p/'comm').read_bytes().strip()
+        except FileNotFoundError:
+            continue  # The process exited during enumeration.
+        if name == b'hub-recovery':
+            raise RuntimeError('stop all hub-recovery processes before restoring')
     guard=os.environ.get('HUB_LOCAL_GUARD')
     if not guard and set(os.listdir('/sys/class/net'))!={'lo'}:
         raise RuntimeError('loopback-only network required')

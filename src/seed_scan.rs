@@ -15,13 +15,22 @@ use bitcoin::{
 use ldk_node::lightning::{
     ln::chan_utils::get_to_countersigner_keyed_anchor_redeemscript, sign::STATIC_PAYMENT_KEY_COUNT,
 };
-use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::{Client, RequestBuilder};
 use serde::{de::DeserializeOwned, Deserialize};
-use std::{collections::HashSet, io::Read, str::FromStr, time::Duration};
+use std::{collections::HashSet, str::FromStr, time::Duration};
 use url::Url;
 use zeroize::Zeroizing;
 
+#[derive(Debug)]
+pub struct StaleInput(OutPoint);
+impl std::fmt::Display for StaleInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is no longer confirmed or was spent; rescan", self.0)
+    }
+}
+
 struct Backend {
+    runtime: tokio::runtime::Runtime,
     client: Client,
     base: String,
 }
@@ -50,6 +59,9 @@ impl Backend {
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
             client,
             base: url.as_str().trim_end_matches('/').into(),
         })
@@ -57,20 +69,34 @@ impl Backend {
     fn get(&self, path: &str) -> RequestBuilder {
         self.client.get(format!("{}{}", self.base, path))
     }
-    fn bytes(&self, request: RequestBuilder, limit: u64) -> Result<Vec<u8>> {
-        let response = request
-            .send()
-            .map_err(|e| e.without_url())
-            .context("Esplora request failed")?;
-        ensure!(
-            response.status().is_success(),
-            "Esplora returned HTTP {}",
-            response.status()
-        );
-        let mut bytes = Vec::new();
-        response.take(limit + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= limit, "oversized Esplora response");
-        Ok(bytes)
+    fn bytes(&self, request: RequestBuilder, limit: usize) -> Result<Vec<u8>> {
+        // Async reqwest retains its total request deadline while streaming the body.
+        self.runtime.block_on(async {
+            let mut response = request
+                .send()
+                .await
+                .map_err(|e| e.without_url())
+                .context("Esplora request failed")?;
+            ensure!(
+                response.status().is_success(),
+                "Esplora returned HTTP {}",
+                response.status()
+            );
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| e.without_url())
+                .context("reading Esplora response")?
+            {
+                ensure!(
+                    chunk.len() <= limit - bytes.len(),
+                    "oversized Esplora response"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
+        })
     }
     fn json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         Ok(serde_json::from_slice(
@@ -92,14 +118,14 @@ impl Backend {
             spent: bool,
         }
         let status: Status = self.json(&format!("/tx/{}/status", outpoint.txid))?;
-        ensure!(
-            status.confirmed,
-            "{} is no longer confirmed; rescan",
-            outpoint
-        );
+        if !status.confirmed {
+            return Err(anyhow::Error::msg(StaleInput(outpoint)));
+        }
         let spend: Spend =
             self.json(&format!("/tx/{}/outspend/{}", outpoint.txid, outpoint.vout))?;
-        ensure!(!spend.spent, "{} was spent; rescan", outpoint);
+        if spend.spent {
+            return Err(anyhow::Error::msg(StaleInput(outpoint)));
+        }
         Ok(())
     }
 }
@@ -201,6 +227,7 @@ pub fn discover(
     esplora: &Url,
     start: u32,
     count: u32,
+    check_stop: impl Fn() -> Result<()>,
 ) -> Result<Scan> {
     let end = start.checked_add(count).context("invalid scan range")?;
     ensure!(
@@ -208,6 +235,7 @@ pub fn discover(
         "range exceeds pinned LDK v2 keyspace"
     );
     let backend = Backend::new(esplora)?;
+    check_stop()?;
     backend.chain(network)?;
     let secp = Secp256k1::new();
     let mut branch = branch(mnemonic, network, &secp)?;
@@ -217,6 +245,7 @@ pub fn discover(
         let key = Key::new(&branch, index, &secp)?;
         for (n, script) in key.scripts().into_iter().enumerate() {
             let address = Address::from_script(&script, network)?;
+            check_stop()?;
             let utxos: Vec<Utxo> = backend.json(&format!("/address/{address}/utxo"))?;
             for utxo in utxos {
                 let outpoint = OutPoint::new(utxo.txid, utxo.vout);
@@ -225,6 +254,7 @@ pub fn discover(
                     seen.len() <= 10_000,
                     "too many matching outputs; narrow scan range"
                 );
+                check_stop()?;
                 let raw =
                     backend.bytes(backend.get(&format!("/tx/{}/raw", utxo.txid)), 4_000_000)?;
                 let funding: Transaction = consensus::deserialize(&raw)?;
@@ -247,6 +277,7 @@ pub fn discover(
         }
     }
     branch.private_key.non_secure_erase();
+    check_stop()?;
     found.sort_by_key(|f| f.outpoint);
     Ok(Scan {
         backend,
@@ -276,7 +307,7 @@ impl Scan {
         }
         sign(&inputs, destination, fee_rate_sat_vb)
     }
-    pub fn broadcast(&self, plan: &Plan) -> Result<Txid> {
+    pub fn broadcast(&self, plan: &Plan, before_post: impl FnOnce() -> Result<()>) -> Result<Txid> {
         self.backend.chain(self.network)?;
         for input in &plan.tx.input {
             self.backend.confirmed_unspent(input.previous_output)?;
@@ -287,12 +318,16 @@ impl Scan {
             .client
             .post(format!("{}/tx", self.backend.base))
             .body(hex::encode(consensus::serialize(&plan.tx)));
+        before_post()?;
         let result = self.backend.bytes(request, 128).with_context(|| {
             format!("broadcast not acknowledged; check {expected} before retrying")
         })?;
+        let acknowledged = std::str::from_utf8(&result)
+            .ok()
+            .and_then(|s| Txid::from_str(s.trim()).ok());
         ensure!(
-            Txid::from_str(std::str::from_utf8(&result)?.trim())? == expected,
-            "Esplora broadcast response does not match {expected}"
+            acknowledged == Some(expected),
+            "Esplora broadcast response does not match; check {expected} before retrying"
         );
         Ok(expected)
     }
@@ -439,6 +474,53 @@ mod tests {
             kind: "test",
             outpoint: OutPoint::new(Txid::from_byte_array([76; 32]), index),
         }
+    }
+
+    #[test]
+    fn response_deadline_spans_body_chunks_and_caps_bytes() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+        };
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            for drip in [true, false] {
+                let (mut client, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(&client);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    client,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                for _ in 0..32 {
+                    if client.write_all(b"x").is_err() {
+                        break;
+                    }
+                    if drip {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
+            }
+        });
+        let backend = Backend::new(&url).unwrap();
+        let error = backend
+            .bytes(backend.get("/drip").timeout(Duration::from_millis(400)), 32)
+            .unwrap_err();
+        assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_timeout());
+        assert!(backend
+            .bytes(backend.get("/too-big"), 31)
+            .unwrap_err()
+            .to_string()
+            .contains("oversized"));
+        server.join().unwrap();
     }
 
     #[test]
@@ -653,16 +735,15 @@ mod tests {
                 client.write_all(&body).unwrap();
             }
         });
-        let scan = discover(&fixture(), Network::Regtest, &url, 0, 1).unwrap();
+        let scan = discover(&fixture(), Network::Regtest, &url, 0, 1, || Ok(())).unwrap();
         assert_eq!(scan.outputs().len(), 2);
         let plan = scan.sweep(&destination, 2).unwrap();
         assert_eq!(plan.tx.input.len(), 1);
         assert_eq!(plan.tx.input[0].previous_output, OutPoint::new(id, 0));
         assert!(scan
-            .broadcast(&plan)
+            .broadcast(&plan, || panic!("stale before POST"))
             .unwrap_err()
-            .to_string()
-            .contains("was spent"));
+            .is::<StaleInput>());
         server.join().unwrap();
     }
 
@@ -670,11 +751,13 @@ mod tests {
     fn validates_index_endpoint_and_untrusted_prevout() {
         let url = Url::parse("http://localhost:1").unwrap();
         for (start, count) in [(0, 0), (1000, 1), (u32::MAX, 1)] {
-            assert!(discover(&fixture(), Network::Regtest, &url, start, count)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("range"));
+            assert!(
+                discover(&fixture(), Network::Regtest, &url, start, count, || Ok(()))
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("range")
+            );
         }
         for bad in [
             "http://example.org",

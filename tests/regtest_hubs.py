@@ -13,6 +13,10 @@ from pathlib import Path
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.error import HTTPError, URLError
 
+# Every harness imports this module; fail before any fixture side effects.
+if not __debug__:
+    raise SystemExit('fixture assertions must not be disabled (run without -O)')
+
 NET = build_opener(ProxyHandler({}))
 ROOT = Path(os.environ['REGTEST_ROOT']).resolve()
 CORE = ROOT/'core'
@@ -86,8 +90,6 @@ def api(w, route, payload=None, method=None) -> Any:
 
 
 def main():
-    if not __debug__:
-        raise RuntimeError('fixture assertions must not be disabled')
     os.umask(0o077)
     ROOT.mkdir(mode=0o700); DATA.mkdir(); CORE.mkdir()
     guard=os.environ.get('HUB_LOCAL_GUARD')
@@ -133,8 +135,19 @@ def main():
             invoice=api('B','invoices',dict(amount=50000000,description='local regtest one'))
             paid=api('A','payments/'+invoice['invoice'],{}); assert paid['state']=='settled' and paid['amount']==50000000
             event('payment-settled',sender='A',recipient='B',amount_sat=50000,payment_hash=paid['paymentHash'])
-    scb=sorted((DATA/'B/ldk/static_channel_backups').glob('*.json'))[-1]
-    shutil.copyfile(scb,DATA/'B.scb.json'); (DATA/'B.scb.json').chmod(0o400)
+    funding={c['fundingTxId'] for c in api('B','channels')}
+    assert len(funding)==2
+    def complete_backup():
+        for path in sorted((DATA/'B/ldk/static_channel_backups').glob('*.json'),reverse=True):
+            try:
+                raw=path.read_bytes(); scb=json.loads(raw)
+            except (FileNotFoundError,json.JSONDecodeError):
+                continue  # Hub may still be writing this snapshot.
+            if ({c['funding_tx_id'] for c in scb['channels']}==funding
+                    and len(scb['monitors'])==2 and scb['node_id']==ids['B']):
+                return raw
+    (DATA/'B.scb.json').write_bytes(wait('SCB covering both funded channels',complete_backup))
+    (DATA/'B.scb.json').chmod(0o400)
     amount=50000000 if exact else 30000000
     wait('all channels usable for sender',lambda:sum(c['active'] for c in api(opener,'channels'))==2)
     invoice=api(recipient,'invoices',dict(amount=amount,description='local regtest'))

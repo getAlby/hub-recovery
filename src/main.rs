@@ -368,6 +368,9 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
     }
     if scanning {
         if let Err(e) = scan_passes(args, &mnemonic, destination.as_ref(), &mut report, &rx) {
+            if e.is::<Cancelled>() {
+                return Ok(());
+            }
             let _ = record(
                 &mut report,
                 json!({"event":"stage_failed", "stage":"seed_scan"}),
@@ -459,8 +462,12 @@ fn recover_backup(
 
     // NOTE: simply connecting to peers with channel monitors but an empty channel manager
     // will request channels to be force closed
+    let mut interrupted = rx.try_recv().is_ok();
     println!("Connecting to peers...");
     for ch in &scb.channels {
+        if interrupted {
+            break;
+        }
         if connected_peers.contains(&ch.peer_id) {
             continue;
         }
@@ -484,6 +491,10 @@ fn recover_backup(
             },
         };
 
+        if rx.try_recv().is_ok() {
+            interrupted = true;
+            break;
+        }
         info!("connecting to peer {} {}", peer_addr, ch.peer_id);
         if let Err(e) = node.connect(pkey, peer_addr.clone(), true) {
             error!("failed to connect to peer {}: {}", ch.peer_id, e);
@@ -542,7 +553,7 @@ fn recover_backup(
         balance::explorer_tx_base(args.ldk_network, args.esplora_server.as_str());
     let mut last_balance = Instant::now();
     let mut last_sync = Instant::now();
-    loop {
+    while !interrupted {
         if rx.try_recv().is_ok() {
             println!("Stopping...");
             break;
@@ -625,6 +636,42 @@ fn only_offline_channels_remain(
             ldk_node::LightningBalance::ClaimableOnChannelClose { counterparty_node_id, .. } if failed_peers.contains(counterparty_node_id)))
 }
 
+#[derive(Debug)]
+struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("recovery interrupted")
+    }
+}
+fn check_stop(rx: &mpsc::Receiver<()>) -> Result<()> {
+    if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        Ok(())
+    } else {
+        Err(anyhow::Error::msg(Cancelled))
+    }
+}
+
+fn cancellable_input(
+    rx: &mpsc::Receiver<()>,
+    read: impl FnOnce() -> Result<String> + Send + 'static,
+) -> Result<String> {
+    check_stop(rx)?;
+    let (tx, input) = mpsc::channel();
+    // stdin cannot be interrupted portably. Only detach a pending read when
+    // exiting the CLI; never start another prompt after cancellation.
+    thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    loop {
+        check_stop(rx)?;
+        match input.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => return line,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 fn sweep_approved(
     txid: bitcoin::Txid,
     approved: Option<bitcoin::Txid>,
@@ -638,6 +685,68 @@ fn sweep_approved(
         return Ok(true);
     }
     Ok(ask()? == txid.to_string())
+}
+
+fn propose_sweep(
+    scan: &seed_scan::Scan,
+    dest: &bitcoin::Address,
+    rate: u64,
+    approval: Option<bitcoin::Txid>,
+    pass: u64,
+    report: &mut File,
+    rx: &mpsc::Receiver<()>,
+) -> Result<()> {
+    let plan = scan.sweep(dest, rate)?;
+    anyhow::ensure!(
+        plan.tx.output.len() == 1 && plan.tx.output[0].script_pubkey == dest.script_pubkey(),
+        "unexpected sweep destination"
+    );
+    let txid = plan.tx.compute_txid();
+    let net = plan.tx.output[0].value.to_sat();
+    println!(
+        "Sweep proposal: {} input(s), {} sats to {}, fee {} sats, txid {}.",
+        plan.tx.input.len(),
+        net,
+        dest,
+        plan.fee_sat,
+        txid
+    );
+    record(
+        report,
+        json!({"event":"sweep_proposed", "pass":pass, "txid":txid.to_string(), "destination":dest.to_string(), "net_sat":net, "fee_sat":plan.fee_sat, "inputs":plan.tx.input.iter().map(|i|i.previous_output.to_string()).collect::<Vec<_>>()}),
+    )?;
+    let approved = sweep_approved(txid, approval, || {
+        if io::stdin().is_terminal() {
+            cancellable_input(rx, || {
+                prompt("Check the destination and fee. Type the full txid to broadcast, or press Enter to leave it unspent:")
+            })
+        } else {
+            Ok(String::new())
+        }
+    })?;
+    check_stop(rx)?;
+    if approved {
+        let sent = scan.broadcast(&plan, || {
+            check_stop(rx)?;
+            // Preserve the intended txid even if the server accepts the transaction but its reply is lost.
+            record(
+                report,
+                json!({"event":"broadcast_attempt", "txid":txid.to_string()}),
+            )
+        })?;
+        anyhow::ensure!(
+            sent == txid,
+            "Esplora returned a different transaction ID; verify broadcast manually"
+        );
+        record(
+            report,
+            json!({"event":"broadcast_submitted", "txid":sent.to_string()}),
+        )?;
+        println!("Submitted {sent}. Verify confirmation in your destination wallet.");
+    } else {
+        println!("Sweep not broadcast.");
+    }
+    Ok(())
 }
 
 /// Scan only after the SCB node has stopped, never alongside its monitor sweeper.
@@ -671,7 +780,10 @@ fn scan_passes(
             &args.esplora_server,
             args.scan_start,
             args.scan_count,
-        )?;
+            || check_stop(rx),
+        );
+        check_stop(rx)?;
+        let scan = scan?;
         for output in scan.outputs() {
             println!(
                 "  {}: {} sats, index {}, {}, {}",
@@ -700,54 +812,11 @@ fn scan_passes(
         )?;
         if let (Some(dest), Some(rate)) = (destination, args.fee_rate) {
             if scan.outputs().iter().any(|o| o.confirmed) {
-                let plan = scan.sweep(dest, rate)?;
-                anyhow::ensure!(
-                    plan.tx.output.len() == 1
-                        && plan.tx.output[0].script_pubkey == dest.script_pubkey(),
-                    "unexpected sweep destination"
-                );
-                let txid = plan.tx.compute_txid();
-                let net = plan.tx.output[0].value.to_sat();
-                println!(
-                    "Sweep proposal: {} input(s), {} sats to {}, fee {} sats, txid {}.",
-                    plan.tx.input.len(),
-                    net,
-                    dest,
-                    plan.fee_sat,
-                    txid
-                );
-                record(
-                    report,
-                    json!({"event":"sweep_proposed", "pass":pass, "txid":txid.to_string(), "destination":dest.to_string(), "net_sat":net, "fee_sat":plan.fee_sat, "inputs":plan.tx.input.iter().map(|i|i.previous_output.to_string()).collect::<Vec<_>>()}),
-                )?;
-                let approved = sweep_approved(txid, args.approve_sweep, || {
-                    if io::stdin().is_terminal() {
-                        prompt("Check the destination and fee. Type the full txid to broadcast, or press Enter to leave it unspent:")
-                    } else {
-                        Ok(String::new())
+                match propose_sweep(&scan, dest, rate, args.approve_sweep, pass, report, rx) {
+                    Err(e) if args.scan_interval.is_some() && e.is::<seed_scan::StaleInput>() => {
+                        eprintln!("{e}")
                     }
-                })?;
-                if rx.try_recv().is_ok() {
-                    break;
-                }
-                if approved {
-                    // Keep the intended txid even if the server accepts the transaction but its response is lost.
-                    record(
-                        report,
-                        json!({"event":"broadcast_attempt", "txid":txid.to_string()}),
-                    )?;
-                    let sent = scan.broadcast(&plan).context("broadcast not verified; check the proposed transaction ID on-chain before retrying")?;
-                    anyhow::ensure!(
-                        sent == txid,
-                        "Esplora returned a different transaction ID; verify broadcast manually"
-                    );
-                    record(
-                        report,
-                        json!({"event":"broadcast_submitted", "txid":sent.to_string()}),
-                    )?;
-                    println!("Submitted {sent}. Verify confirmation in your destination wallet.");
-                } else {
-                    println!("Sweep not broadcast.");
+                    result => result?,
                 }
             }
         }
@@ -847,6 +916,21 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocked_approval_is_cancelled_without_input() {
+        let (stop, rx) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let err = cancellable_input(&rx, move || {
+            stop.send(()).unwrap();
+            // Fail rather than hang if the cancellation path regresses.
+            let _ = blocked.recv_timeout(Duration::from_secs(3));
+            Ok("not approved".into())
+        })
+        .unwrap_err();
+        assert!(err.is::<Cancelled>());
+        release.send(()).unwrap();
+    }
+
     use super::*;
 
     const NODE_ID: &str = "037e702144c4fa485d42f0f69864e943605823763866cf4bf619d2d2cf2eda420b";

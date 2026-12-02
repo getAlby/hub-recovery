@@ -16,7 +16,13 @@ def main():
     assert h.rpc('getblockchaininfo')['chain']=='regtest'
     events=[json.loads(l) for l in (h.ROOT/'evidence.jsonl').read_text().splitlines()]
     mixed=next(e for e in events if e['event']=='mixed-state')
-    expected={mixed['peer_commitment']} | {e['spent_by'] for e in events if e['event']=='manual-connect-result' and e['spent_by']}
+    expected={mixed['peer_commitment']}
+    manual=[e for e in events if e['event']=='manual-connect-result']
+    if manual:
+        assert len(manual)==1
+        second=manual[0]['spent_by']
+        assert second and second not in expected, 'manual reconnect must spend the other funding outpoint in a distinct commitment'
+        expected.add(second)
     dest=h.rpc('getnewaddress'); assert dest.startswith('bcrt1')
     common=[os.environ['RECOVERY_BIN'],'--use-workdir','--seed-only','-n','regtest','--esplora-server',
             'http://127.0.0.1:'+str(19880+h.OFFSET),'--fee-rate','2','--sweep-to',dest]
@@ -35,7 +41,10 @@ def main():
     h.rpc('generatetoaddress',2,h.rpc('getnewaddress')); utxo=h.rpc('gettxout',txid,0)
     assert Decimal(str(utxo['value']))*100_000_000==plan['net_sat'] and utxo['confirmations']>=2
     assert utxo['scriptPubKey']['address']==dest
-    h.event('seed-sweep-confirmed-by-core',txid=txid,inputs=len(outs),fee_sat=plan['fee_sat'],
+    inputs=h.rpc('getrawtransaction',txid,'true')['vin']
+    assert len(inputs)==len(outs)
+    assert {f"{v['txid']}:{v['vout']}" for v in inputs}=={e['outpoint'] for e in outs}
+    h.event('seed-sweep-confirmed-by-core',txid=txid,inputs=len(inputs),fee_sat=plan['fee_sat'],
             net_sat=plan['net_sat'],confirmations=utxo['confirmations'])
 
 if __name__=='__main__': main()
