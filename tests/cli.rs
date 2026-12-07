@@ -82,7 +82,7 @@ fn missing_backup_prompts_for_peers_and_scans_without_them() {
     assert!(!folder.0.join("ldk_data").exists());
 }
 #[test]
-fn seed_only_with_peers_starts_peer_closures_before_scanning() {
+fn seed_only_still_scans_when_peer_closures_cannot_start() {
     let folder = Folder::new();
     let result = folder.run(&[
         "--seed-only",
@@ -91,12 +91,14 @@ fn seed_only_with_peers_starts_peer_closures_before_scanning() {
         "--peer-address",
         &format!("{NODE}@127.0.0.1:1"),
     ]);
-    // The node cannot start without Esplora, so no peer is contacted and nothing is scanned.
+    // The node cannot start without Esplora, but the scan is still attempted.
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("failed to start LDK node"));
     let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
-    assert!(report.contains("\"stage\":\"peer_closures\""));
-    assert!(!report.contains("peer_contact") && !report.contains("scan_started"));
+    let peer_failure = report.find("\"stage\":\"peer_closures\"").unwrap();
+    let scan = report.find("scan_started").unwrap();
+    assert!(peer_failure < scan);
+    assert!(!report.contains("peer_contact"));
 }
 #[cfg(unix)]
 #[test]
