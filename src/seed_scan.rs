@@ -238,14 +238,19 @@ impl CloseWatch {
     /// Finds the funding output of a channel from its v1 channel ID (the funding txid
     /// with the output index XORed into the last two bytes). Returns `None` if no such
     /// transaction exists, e.g. for a v2 channel ID.
-    pub fn funding_outpoint(&self, channel_id: &[u8; 32]) -> Result<Option<OutPoint>> {
+    pub fn funding_outpoint(
+        &self,
+        channel_id: &[u8; 32],
+        check_stop: impl Fn() -> Result<()>,
+    ) -> Result<Option<OutPoint>> {
         for vout in 0..Self::MAX_FUNDING_VOUT {
+            check_stop()?;
             let mut bytes = *channel_id;
             bytes[30] ^= (vout >> 8) as u8;
             bytes[31] ^= vout as u8;
             let txid = Txid::from_byte_array(bytes);
             let path = format!("/tx/{txid}/raw");
-            let Some(raw) = with_retry(|| Ok(()), || self.0.optional(&path, 4_000_000))? else {
+            let Some(raw) = with_retry(&check_stop, || self.0.optional(&path, 4_000_000))? else {
                 continue;
             };
             let tx: Transaction = consensus::deserialize(&raw)?;
@@ -536,15 +541,9 @@ impl Scan {
     pub fn can_sweep(&self, fee_rate_sat_vb: u64) -> bool {
         economic_inputs(&self.found, fee_rate_sat_vb).is_ok()
     }
-    /// Forgets the payouts spent by `plan`, so that a later sweep skips them.
-    pub fn forget_swept(&mut self, plan: &Plan) {
-        self.found.retain(|f| {
-            !plan
-                .tx
-                .input
-                .iter()
-                .any(|input| input.previous_output == f.outpoint)
-        });
+    /// Forgets outpoints that this recovery has already submitted sweeps for.
+    pub fn exclude_swept(&mut self, swept: &HashSet<OutPoint>) {
+        self.found.retain(|f| !swept.contains(&f.outpoint));
     }
     pub fn sweep(&self, destination: &Address, fee_rate_sat_vb: u64) -> Result<Plan> {
         ensure!(
