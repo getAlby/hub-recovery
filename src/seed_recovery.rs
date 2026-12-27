@@ -370,17 +370,16 @@ fn wait_for_spendable(scan: &mut seed_scan::Scan, rx: &mpsc::Receiver<()>) -> Re
     let mut any_spendable = false;
     loop {
         // A failed request is retried on the next round.
-        match scan.refresh_waiting() {
-            Ok(refreshed) => {
-                for value in refreshed.spendable_sat {
-                    println!("  {value} sats: now spendable");
-                    any_spendable = true;
-                }
-                for value in refreshed.gone_sat {
-                    println!("  {value} sats: the closing transaction is no longer known. Run again later in a new folder.");
-                }
-            }
-            Err(e) => error!("failed to check waiting payouts: {:#}", e),
+        let refreshed = scan.refresh_waiting();
+        for value in refreshed.spendable_sat {
+            println!("  {value} sats: now spendable");
+            any_spendable = true;
+        }
+        for value in refreshed.gone_sat {
+            println!("  {value} sats: the closing transaction is no longer known. Run again later in a new folder.");
+        }
+        for e in refreshed.errors {
+            error!("failed to check a waiting payout: {:#}", e);
         }
         let waiting = waiting_payouts(scan);
         if waiting == 0 {

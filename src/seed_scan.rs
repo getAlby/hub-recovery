@@ -446,11 +446,13 @@ pub fn discover(
     })
 }
 
-/// Values, in sats, of the waiting payouts that changed in `Scan::refresh_waiting`.
+/// Values, in sats, of the waiting payouts that changed in `Scan::refresh_waiting`,
+/// and the status requests that failed. Those payouts are still waiting.
 #[derive(Default)]
 pub struct Refreshed {
     pub spendable_sat: Vec<u64>,
     pub gone_sat: Vec<u64>,
+    pub errors: Vec<anyhow::Error>,
 }
 
 // ldk-node's on-chain wallet uses the mnemonic master directly, NOT the
@@ -510,27 +512,29 @@ impl Scan {
     }
     /// Checks the payouts whose closing transaction was not confirmed yet.
     /// Those that are confirmed now become spendable; those whose closing
-    /// transaction the server no longer knows are dropped.
-    pub fn refresh_waiting(&mut self) -> Result<Refreshed> {
+    /// transaction the server no longer knows are dropped. A failed request
+    /// leaves that payout waiting and does not hide what changed for the others.
+    pub fn refresh_waiting(&mut self) -> Refreshed {
         let mut refreshed = Refreshed::default();
         let mut i = 0;
         while i < self.found.len() {
             if !self.found[i].confirmed {
-                match self.tx_confirmed(self.found[i].outpoint.txid)? {
-                    Some(true) => {
+                match self.tx_confirmed(self.found[i].outpoint.txid) {
+                    Ok(Some(true)) => {
                         self.found[i].confirmed = true;
                         refreshed.spendable_sat.push(self.found[i].value_sat);
                     }
-                    Some(false) => {}
-                    None => {
+                    Ok(Some(false)) => {}
+                    Ok(None) => {
                         refreshed.gone_sat.push(self.found.remove(i).value_sat);
                         continue;
                     }
+                    Err(e) => refreshed.errors.push(e),
                 }
             }
             i += 1;
         }
-        Ok(refreshed)
+        refreshed
     }
     /// Whether any spendable payout is worth more than the fee to sweep it.
     pub fn can_sweep(&self, fee_rate_sat_vb: u64) -> bool {
@@ -1117,5 +1121,84 @@ mod tests {
         utxo.vout = 0;
         utxo.txid = Txid::all_zeros();
         assert!(verify_prevout(&tx, &utxo, &spk).is_err());
+    }
+
+    /// Serves one canned response per request, in order, and checks each path.
+    fn serve_in_order(
+        responses: Vec<(String, u16, &'static [u8])>,
+    ) -> (Url, std::thread::JoinHandle<()>) {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            for (path, code, body) in responses {
+                let (mut client, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(&client);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    client,
+                    "HTTP/1.1 {code} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                client.write_all(body).unwrap();
+            }
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn failed_status_request_keeps_other_newly_spendable_payouts() {
+        // Payouts A and B both wait for their closing transaction. In the first
+        // round A confirms and the status request for B fails; in the second the
+        // server no longer knows B's closing transaction.
+        let mut a = sampled(0, false, 40_000);
+        a.confirmed = false;
+        a.outpoint = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        let mut b = sampled(1, false, 60_000);
+        b.confirmed = false;
+        b.outpoint = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        let (a_tx, b_tx) = (a.outpoint.txid, b.outpoint.txid);
+        let (url, server) = serve_in_order(vec![
+            (format!("/tx/{a_tx}/status"), 200, br#"{"confirmed":true}"#),
+            (format!("/tx/{b_tx}/status"), 400, b""),
+            (format!("/tx/{b_tx}/status"), 404, b""),
+        ]);
+        let mut scan = Scan {
+            backend: Backend::new(&url).unwrap(),
+            network: Network::Regtest,
+            found: vec![a, b],
+        };
+
+        // What `wait_for_spendable` learns from each round.
+        let mut spendable = Vec::new();
+        let mut gone = Vec::new();
+        let mut errors = 0;
+        for _ in 0..2 {
+            let refreshed = scan.refresh_waiting();
+            spendable.extend(refreshed.spendable_sat);
+            gone.extend(refreshed.gone_sat);
+            errors += refreshed.errors.len();
+        }
+        server.join().unwrap();
+
+        // A must be reported as spendable, or the second sweep is skipped.
+        assert_eq!(spendable, vec![40_000]);
+        assert_eq!(gone, vec![60_000]);
+        assert_eq!(errors, 1);
+        assert_eq!(scan.outputs().len(), 1);
+        assert!(scan.outputs()[0].confirmed);
+        assert_eq!(scan.outputs()[0].outpoint.txid, a_tx);
     }
 }
