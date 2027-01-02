@@ -93,6 +93,7 @@ pub fn recover_from_seed(
     dir: &Path,
     mnemonic: &Mnemonic,
     peers: &HashMap<PublicKey, SocketAddress>,
+    withdraw: Option<&bitcoin::Address>,
     report: &mut File,
     rx: &mpsc::Receiver<()>,
 ) -> Result<()> {
@@ -103,7 +104,7 @@ pub fn recover_from_seed(
             wait_for_closes(args, &requested, report, rx)?;
         }
         stage = "seed_scan";
-        scan_and_sweep(args, mnemonic, !peers.is_empty(), report, rx)
+        scan_and_sweep(args, mnemonic, !peers.is_empty(), withdraw, report, rx)
     };
     match steps() {
         Err(e) if e.is::<Cancelled>() => Ok(()),
@@ -293,12 +294,13 @@ fn wait_for_closes(
     }
 }
 
-/// Sweeps the payouts that are spendable now to `dest`. Returns the sweep
-/// transaction and the amount that reaches the wallet, or `None` if no payout
-/// is worth the fee to sweep it.
+/// Sweeps the payouts that are spendable now to `dest`, which is shown to the
+/// user as `dest_name`. Returns the sweep transaction and the amount that
+/// reaches `dest`, or `None` if no payout is worth the fee to sweep it.
 fn sweep_spendable(
     scan: &mut seed_scan::Scan,
     dest: &bitcoin::Address,
+    dest_name: &str,
     explorer_tx_base: Option<&str>,
     pass: u64,
     report: &mut File,
@@ -318,8 +320,8 @@ fn sweep_spendable(
     let txid = plan.tx.compute_txid();
     let net = plan.tx.output[0].value.to_sat();
     println!(
-        "Sweeping {} sats to your on-chain wallet {} (fee {} sats)...",
-        net, dest, plan.fee_sat
+        "Sweeping {} sats to {} {} (fee {} sats)...",
+        net, dest_name, dest, plan.fee_sat
     );
     info!("sweep {} spends {} payout(s)", txid, plan.tx.input.len());
     record(
@@ -426,6 +428,7 @@ fn scan_and_sweep(
     args: &Args,
     mnemonic: &Mnemonic,
     peers_contacted: bool,
+    withdraw: Option<&bitcoin::Address>,
     report: &mut File,
     rx: &mpsc::Receiver<()>,
 ) -> Result<()> {
@@ -482,7 +485,14 @@ fn scan_and_sweep(
             }
         );
     }
-    let destination = seed_scan::hub_receive_address(mnemonic, args.ldk_network)?;
+    // The payouts are swept straight to the user's address, if there is one.
+    let (destination, dest_name) = match withdraw {
+        Some(address) => (address.clone(), "your address"),
+        None => (
+            seed_scan::hub_receive_address(mnemonic, args.ldk_network)?,
+            "your on-chain wallet",
+        ),
+    };
     let explorer_tx_base =
         balance::explorer_tx_base(args.ldk_network, args.esplora_server.as_str());
     let explorer_tx_base = explorer_tx_base.as_deref();
@@ -494,6 +504,7 @@ fn scan_and_sweep(
         sweeps.extend(sweep_spendable(
             &mut scan,
             &destination,
+            dest_name,
             explorer_tx_base,
             1,
             report,
@@ -504,6 +515,7 @@ fn scan_and_sweep(
         sweeps.extend(sweep_spendable(
             &mut scan,
             &destination,
+            dest_name,
             explorer_tx_base,
             2,
             report,
@@ -515,7 +527,11 @@ fn scan_and_sweep(
     }
     let recovered: u64 = sweeps.iter().map(|(_, sats)| sats).sum();
     println!(
-        "Recovery completed successfully. {recovered} sats were recovered to your on-chain wallet."
+        "Recovery completed successfully. {recovered} sats were recovered to {dest_name}{}.",
+        match withdraw {
+            Some(address) => format!(" {address}"),
+            None => String::new(),
+        }
     );
     println!("{other_channels_hint}");
     Ok(())

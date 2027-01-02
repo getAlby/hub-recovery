@@ -126,12 +126,43 @@ fn only_seed_only_is_added_to_original_help() {
             "--ldk-network",
             "--esplora-server",
             "--peer-address",
+            "--withdraw-address",
             "--use-workdir",
             "--help"
         ]
         .into_iter()
         .collect()
     );
+}
+#[test]
+fn bad_withdraw_address_stops_before_anything_is_contacted() {
+    let folder = Folder::new();
+    // Malformed, and a testnet address on mainnet.
+    for address in [
+        "not-an-address",
+        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+    ] {
+        let result = folder.run(&["--seed-only", "--withdraw-address", address]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid --withdraw-address"));
+        assert!(!folder.0.join("hub-recovery-report.jsonl").exists());
+    }
+}
+#[test]
+fn withdraw_address_prompt_repeats_until_valid_or_empty() {
+    let folder = Folder::new();
+    let args = ["--seed-only", "--esplora-server", "http://127.0.0.1:0"];
+    let result = folder.input(
+        &args,
+        b"nonsense\nbc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\n",
+    );
+    assert!(!result.status.success()); // Deliberately unavailable loopback endpoint.
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("Try again"));
+    assert!(stdout
+        .contains("Recovered funds will be sent to bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4."));
+    let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
+    assert!(report.contains("\"withdraw_address\":\"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\""));
 }
 #[test]
 fn invalid_backup_no_fallback_and_seed_only_rejects_peer_flags() {
@@ -295,6 +326,14 @@ fn failed_seed_scan_queries_only_esplora_and_preserves_partial_report() {
 // by the CLI without borrowing its fee or wallet-derivation implementation.
 #[test]
 fn full_scan_sweeps_ready_then_waiting_payouts_to_first_hub_receive_address() {
+    full_scan_sweeps_ready_then_waiting_payouts(None);
+}
+#[test]
+fn full_scan_sweeps_ready_then_waiting_payouts_to_withdraw_address() {
+    full_scan_sweeps_ready_then_waiting_payouts(Some("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"));
+}
+/// Without `withdraw`, the payouts must go to the first Hub receive address.
+fn full_scan_sweeps_ready_then_waiting_payouts(withdraw: Option<&str>) {
     use bitcoin::{
         absolute, consensus, transaction, Address, Amount, Network, OutPoint, Transaction, TxIn,
         TxOut,
@@ -304,6 +343,10 @@ fn full_scan_sweeps_ready_then_waiting_payouts_to_first_hub_receive_address() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let words = format!("{}about", "abandon ".repeat(11)); // BIP84 test vector.
+    let destination = withdraw
+        .unwrap_or("bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu")
+        .to_string();
+    let expected_destination = destination.clone();
     let server = thread::spawn(move || {
         let mut queries = HashSet::new();
         let mut funding = Vec::<Transaction>::new();
@@ -410,7 +453,7 @@ fn full_scan_sweeps_ready_then_waiting_payouts_to_first_hub_receive_address() {
                         Address::from_script(&tx.output[0].script_pubkey, Network::Bitcoin)
                             .unwrap()
                             .to_string(),
-                        "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+                        expected_destination
                     );
                     let fee = 50_000 - tx.output[0].value.to_sat();
                     assert!((2 * tx.vsize() as u64..=2 * tx.vsize() as u64 + 4).contains(&fee));
@@ -440,6 +483,7 @@ fn full_scan_sweeps_ready_then_waiting_payouts_to_first_hub_receive_address() {
             "--esplora-server",
             &endpoint,
         ])
+        .args(withdraw.iter().flat_map(|a| ["--withdraw-address", a]))
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -451,8 +495,19 @@ fn full_scan_sweeps_ready_then_waiting_payouts_to_first_hub_receive_address() {
     let report = fs::read_to_string(folder.0.join("hub-recovery-report.jsonl")).unwrap();
     assert!(report.contains("broadcast_submitted") && report.contains("\"fee_rate_sat_vb\":2"));
     assert_eq!(report.matches("broadcast_submitted").count(), 2);
+    assert_eq!(
+        report
+            .matches(&format!("\"destination\":\"{destination}\""))
+            .count(),
+        2
+    );
     let stdout = String::from_utf8_lossy(&result.stdout);
+    let destination_line = match withdraw {
+        Some(address) => format!("Recovered funds will be sent to {address}."),
+        None => "Recovered funds will stay in your Alby Hub on-chain wallet.".to_string(),
+    };
     for line in [
+        destination_line.as_str(),
         "Found 2 payout(s) to recover:",
         "50000 sats: ready to sweep",
         "50000 sats: channel was closed, waiting to become spendable",
