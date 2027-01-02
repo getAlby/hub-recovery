@@ -106,3 +106,19 @@ Expected:
 - `list-channels` is empty.
 
 Shut this hub down when done.
+
+### 7. Variant: send the funds to an address (`--withdraw-address`)
+
+This checks that the recovered funds are sent to the user's own address. It is a separate run: use a hub with a new seed, and steps 1 to 3 as above.
+
+Before step 1, get a destination address from a wallet with a **different** seed. For example, set up a second hub in its own folder, run `get-onchain-address`, and shut it down again.
+
+In step 4, add `--withdraw-address <destination address>` to the command.
+
+Expected, in addition to step 5:
+
+- The output shows `Recovered funds will be sent to <destination address>` before the tool connects to a peer.
+- After `Recovery from the backup file finished`, the tool prints `Sending the … sats in your on-chain wallet to <destination address>`, a transaction link, and then `… sats were sent to <destination address> (fee … sats)` once the transaction is confirmed. It then prints `Recovery completed successfully` and exits.
+- The transaction has one output. It pays the destination address the whole wallet balance (the on-chain change from opening the channel plus the swept channel funds) minus its fee. Example: a wallet holding 457,949 sats sent 456,886 sats (fee 1,063 sats, 6 sat/vB).
+- `hub-recovery-report.jsonl` has `withdrawal_attempt`, `withdrawal_submitted` and `withdrawal_confirmed` events.
+- In step 6, the restored hub shows `onchain.spendableSat` of 0.
