@@ -504,7 +504,9 @@ fn full_scan_sweeps_ready_then_waiting_payouts(withdraw: Option<&str>) {
     let stdout = String::from_utf8_lossy(&result.stdout);
     let destination_line = match withdraw {
         Some(address) => format!("Recovered funds will be sent to {address}."),
-        None => "Recovered funds will stay in your Alby Hub on-chain wallet.".to_string(),
+        None => {
+            "Recovered funds will stay in the on-chain wallet of your recovery phrase.".to_string()
+        }
     };
     for line in [
         destination_line.as_str(),
@@ -517,6 +519,18 @@ fn full_scan_sweeps_ready_then_waiting_payouts(withdraw: Option<&str>) {
         assert!(stdout.contains(line), "missing {line:?} in:\n{stdout}");
     }
     assert!(!report.contains(&words));
-    assert!(!folder.0.join("ldk_data").exists());
+    // With a withdrawal address, the on-chain wallet is checked for other
+    // funds after the sweeps. The fixture is gone by then, so that check fails;
+    // it must be reported without failing the recovery.
+    assert_eq!(
+        stdout.contains("Could not check the on-chain wallet of your recovery phrase"),
+        withdraw.is_some(),
+        "{stdout}"
+    );
+    assert_eq!(
+        report.contains("wallet_withdrawal_failed"),
+        withdraw.is_some()
+    );
+    assert_eq!(folder.0.join("ldk_data").exists(), withdraw.is_some());
     server.join().unwrap();
 }

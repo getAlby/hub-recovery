@@ -235,6 +235,13 @@ impl CloseWatch {
     pub fn new(esplora: &Url) -> Result<Self> {
         Ok(Self(Backend::new(esplora)?))
     }
+    /// Whether the server knows this transaction, confirmed or not.
+    pub fn knows_tx(&self, txid: Txid) -> Result<bool> {
+        Ok(self
+            .0
+            .optional(&format!("/tx/{txid}/status"), 4096)?
+            .is_some())
+    }
     /// Finds the funding output of a channel from its v1 channel ID (the funding txid
     /// with the output index XORed into the last two bytes). Returns `None` if no such
     /// transaction exists, e.g. for a v2 channel ID.

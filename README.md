@@ -163,7 +163,7 @@ For Alby Hub’s LDK channels opened or spliced with v2 keys (verified in v1.21.
 
 This is a separate recovery from the recovery with a backup file: when you provide a backup file, the tool only recovers the channels in it. If you had channels that are not in your backup file, run the tool again without a backup file, in a **new, empty folder**.
 
-With no backup file, the tool asks whether to continue using only the phrase. Pass `--seed-only` to skip this question in a non-interactive run. Confirmed payouts are swept to the Bitcoin address you enter, or back to your Hub wallet if you enter none (see [Sending the recovered funds to your own address](#sending-the-recovered-funds-to-your-own-address)). Use a trusted Esplora server: it can link the addresses being scanned.
+With no backup file, the tool asks whether to continue using only the phrase. Pass `--seed-only` to skip this question in a non-interactive run. Confirmed payouts are swept to the Bitcoin address you enter, or to the on-chain wallet of your recovery phrase if you enter none (see [Sending the recovered funds to your own address](#sending-the-recovered-funds-to-your-own-address)). Use a trusted Esplora server: it can link the addresses being scanned.
 
 ### Closing channels that are still open
 
@@ -194,7 +194,7 @@ hub-recovery -h
 
 ## Sending the recovered funds to your own address
 
-Before the recovery starts, the tool asks for a Bitcoin address. **Pasting a receive address of a wallet you control is recommended**: the funds then arrive in that wallet, and you do not have to restore your recovery phrase in an Alby Hub to use them. Check the address the tool prints back before you continue. If you press Enter without an address, the funds stay in your Alby Hub on-chain wallet.
+Before the recovery starts, the tool asks for a Bitcoin address. **Pasting a receive address of a wallet you control is recommended**: the funds then arrive in that wallet, and you do not have to restore your recovery phrase in an Alby Hub to use them. Check the address the tool prints back before you continue. If you press Enter without an address, the funds stay in the on-chain wallet of your recovery phrase. To use them, restore the phrase in Alby Hub.
 
 In a non-interactive run, pass the address with `--withdraw-address` (use the file name of the tool you downloaded):
 
@@ -204,10 +204,17 @@ In a non-interactive run, pass the address with `--withdraw-address` (use the fi
 
 What is sent depends on the kind of recovery:
 
-- **With a backup file:** when the recovery is finished, the tool sends **everything** in your Alby Hub on-chain wallet to the address in one transaction: the recovered channel funds and any funds that were already in the wallet. It then waits for that transaction to confirm. If some peers could not be reached, the funds recovered so far are still sent.
-- **Without a backup file:** the channel payouts are swept straight to the address. Funds that were already in your Alby Hub on-chain wallet are not moved.
+- **With a backup file:** when the recovery is finished, the tool sends **everything** in the on-chain wallet of your recovery phrase to the address in one transaction: the recovered channel funds and any funds that were already in the wallet. It then waits for that transaction to confirm. If some peers could not be reached, the funds recovered so far are still sent.
+- **Without a backup file:** the channel payouts are swept straight to the address. The tool then checks the on-chain wallet of your recovery phrase and sends any funds that were already there to the address too, in a second transaction.
 
-If you stop the tool with `Ctrl+C` before the recovery is finished, or the final transaction cannot be sent, nothing is lost: the recovered funds are in your Alby Hub on-chain wallet. Run the recovery again in a **new, empty folder** with the same address to send them (see [Running the recovery again](#running-the-recovery-again)).
+In both cases the tool checks that the server knows the final transaction before it reports it as sent. If it cannot verify this, it prints the transaction so that you can check it in a block explorer.
+
+If you stop the tool with `Ctrl+C` before it is finished, or the final transaction cannot be sent, nothing is lost. Where the funds are depends on the kind of recovery:
+
+- **With a backup file:** funds that were already recovered are in the on-chain wallet of your recovery phrase. Funds of channels that are not closed and swept yet are still in those channels.
+- **Without a backup file:** payouts that were already swept are at your address or on their way to it; check the transactions the tool printed. Payouts that were not swept yet are still on-chain, and other funds are still in the on-chain wallet of your recovery phrase.
+
+In both cases, run the recovery again in a **new, empty folder** with the same address to send the rest (see [Running the recovery again](#running-the-recovery-again)).
 
 ## Running the recovery again
 

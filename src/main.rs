@@ -47,6 +47,9 @@ const RERUN_DOCS_URL: &str = "https://github.com/getAlby/hub-recovery#running-th
 /// README section explaining what to do if a peer's address has changed.
 const PEER_ADDRESS_DOCS_URL: &str =
     "https://github.com/getAlby/hub-recovery#if-a-peers-address-has-changed";
+/// How long to wait for the Esplora server to know a withdrawal after LDK was
+/// asked to broadcast it.
+const WITHDRAWAL_BROADCAST_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
 struct Args {
@@ -81,7 +84,7 @@ struct Args {
 
     /// Bitcoin address to send the recovered funds to. If you do not provide
     /// a value, you will be asked for one; without an address, the funds
-    /// stay in your Alby Hub on-chain wallet.
+    /// stay in the on-chain wallet of your recovery phrase.
     #[arg(long, value_name = "ADDRESS")]
     withdraw_address: Option<String>,
 
@@ -195,20 +198,25 @@ fn parse_peer_address_overrides(values: &[String]) -> Result<HashMap<PublicKey, 
         .collect()
 }
 
-/// Parses a withdrawal address and checks that it belongs to `network`.
+/// Parses a withdrawal address and checks that it belongs to `network` and is
+/// of a kind that a wallet can spend from.
 fn parse_withdraw_address(s: &str, network: Network) -> Result<bitcoin::Address> {
-    s.trim()
+    let address = s
+        .trim()
         .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
         .map_err(|e| anyhow!("invalid Bitcoin address: {e}"))?
         .require_network(network)
-        .map_err(|_| anyhow!("this is not a {network} address"))
+        .map_err(|_| anyhow!("this is not a {network} address"))?;
+    seed_scan::validate_sweep_destination(&address)
+        .map_err(|_| anyhow!("this kind of address is not supported"))?;
+    Ok(address)
 }
 
 /// Asks where to send the recovered funds. `None` keeps them in the Hub
 /// on-chain wallet. End of input counts as an empty line, so a run without a
 /// terminal behaves as it did before this question existed.
 fn prompt_withdraw_address(network: Network) -> Result<Option<bitcoin::Address>> {
-    println!("Paste a Bitcoin address to receive the recovered funds (recommended), or press Enter to keep them in your Alby Hub on-chain wallet:");
+    println!("Paste a Bitcoin address to receive the recovered funds (recommended). Or press Enter to keep them in the on-chain wallet of your recovery phrase:");
     loop {
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
@@ -218,7 +226,7 @@ fn prompt_withdraw_address(network: Network) -> Result<Option<bitcoin::Address>>
         match parse_withdraw_address(&input, network) {
             Ok(address) => return Ok(Some(address)),
             Err(e) => println!(
-                "{e:#}. Try again, or press Enter to keep the funds in your Alby Hub on-chain wallet:"
+                "{e:#}. Try again, or press Enter to keep the funds in the on-chain wallet of your recovery phrase:"
             ),
         }
     }
@@ -361,15 +369,9 @@ fn run(args: &Args, dir: &Path) -> Result<()> {
     match &withdraw {
         Some(address) => {
             println!("Recovered funds will be sent to {address}. Check that this address is correct; press Ctrl-C now if it is not.");
-            if scb.is_some() {
-                println!(
-                    "Funds that are already in your Alby Hub on-chain wallet are sent there too."
-                );
-            } else {
-                println!("Funds that are already in your Alby Hub on-chain wallet are not moved.");
-            }
+            println!("Funds that are already in the on-chain wallet of your recovery phrase are sent there too.");
         }
-        None => println!("Recovered funds will stay in your Alby Hub on-chain wallet."),
+        None => println!("Recovered funds will stay in the on-chain wallet of your recovery phrase. To use them, restore the phrase in Alby Hub."),
     }
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
@@ -673,11 +675,16 @@ fn recover_from_backup_file(
     // Also after a partial recovery (an unreached peer), so that what was
     // recovered does not wait for the rest. Not after Ctrl-C.
     let withdrawal = match withdraw {
-        Some(dest) if outcome != BackupFileOutcome::Interrupted => {
-            withdraw_all(&node, dest, explorer_tx_base.as_deref(), report, rx)
-        }
+        Some(dest) if outcome != BackupFileOutcome::Interrupted => withdraw_all(
+            &node,
+            dest,
+            &args.esplora_server,
+            explorer_tx_base.as_deref(),
+            report,
+            rx,
+        ),
         Some(dest) => {
-            println!("Stopped before the recovery finished: nothing was sent to {dest}. Funds recovered so far are in your Alby Hub on-chain wallet. To send them, run again in a new folder with the same address.");
+            println!("Stopped before the recovery finished: nothing was sent to {dest}. Funds recovered so far are in the on-chain wallet of your recovery phrase. To send them, run again in a new folder with the same address.");
             Ok(())
         }
         None => Ok(()),
@@ -695,20 +702,31 @@ fn recover_from_backup_file(
 
 /// Sends everything in the node's on-chain wallet to `dest` and waits for the
 /// transaction to confirm. A send that fails is reported to the user and is
-/// not an error: the funds are then still in the Hub on-chain wallet.
+/// not an error: the funds are then still in the on-chain wallet of the
+/// recovery phrase.
 fn withdraw_all(
     node: &ldk_node::Node,
     dest: &bitcoin::Address,
+    esplora_server: &Url,
     explorer_tx_base: Option<&str>,
     report: &mut File,
     rx: &mpsc::Receiver<()>,
 ) -> Result<()> {
     let balance = node.list_balances().spendable_onchain_balance_sats;
     if balance == 0 {
-        println!("Nothing to send to {dest}: your on-chain wallet is empty.");
+        println!(
+            "Nothing to send to {dest}: the on-chain wallet of your recovery phrase is empty."
+        );
         return Ok(());
     }
-    println!("Sending the {balance} sats in your on-chain wallet to {dest} (the network fee is deducted)...");
+    // A Ctrl-C that arrived since the last check must stop the send, not only
+    // the wait for its confirmation.
+    if rx.try_recv().is_ok() {
+        println!("Stopped: nothing was sent to {dest}. The {balance} sats are in the on-chain wallet of your recovery phrase. To send them, run again in a new folder with the same address.");
+        return Ok(());
+    }
+    let chain = seed_scan::CloseWatch::new(esplora_server)?;
+    println!("Sending the {balance} sats in the on-chain wallet of your recovery phrase to {dest} (the network fee is deducted)...");
     record(
         report,
         json!({"event":"withdrawal_attempt", "destination":dest.to_string(), "wallet_spendable_sat":balance}),
@@ -722,22 +740,40 @@ fn withdraw_all(
         Err(e) => {
             error!("failed to send funds to {}: {:?}", dest, e);
             record(report, json!({"event":"withdrawal_failed"}))?;
-            println!("Could not send the funds to {dest}: {e}. They are safe in your Alby Hub on-chain wallet. To try again, run the recovery in a new folder with the same address, or restore your recovery phrase in Alby Hub to use the funds there.");
+            println!("Could not send the funds to {dest}: {e}. They are safe in the on-chain wallet of your recovery phrase. To try again, run the recovery in a new folder with the same address, or restore the phrase in Alby Hub to use the funds there.");
             return Ok(());
         }
     };
     info!("withdrawal {} to {}", txid, dest);
+    let tx_link = match explorer_tx_base {
+        Some(base) => format!("{base}{txid}"),
+        None => txid.to_string(),
+    };
+    // LDK broadcasts in the background and only logs a failure, so `Ok` above
+    // does not mean that the server has the transaction. Ask the server.
+    let start = Instant::now();
+    let mut known = false;
+    while !known && start.elapsed() < WITHDRAWAL_BROADCAST_WAIT && rx.try_recv().is_err() {
+        thread::sleep(Duration::from_secs(2));
+        known = chain.knows_tx(txid).unwrap_or_else(|e| {
+            error!("failed to look up withdrawal {}: {:#}", txid, e);
+            false
+        });
+    }
+    if !known {
+        record(
+            report,
+            json!({"event":"withdrawal_unverified", "txid":txid.to_string()}),
+        )?;
+        println!("The transaction could not be verified on the server. Check it in a block explorer: {tx_link}");
+        println!("If it is there, your funds are on their way to {dest}. If it is not, they are still in the on-chain wallet of your recovery phrase: run the recovery again in a new folder with the same address.");
+        return Ok(());
+    }
     record(
         report,
         json!({"event":"withdrawal_submitted", "txid":txid.to_string()}),
     )?;
-    println!(
-        "  Sent: {}",
-        match explorer_tx_base {
-            Some(base) => format!("{base}{txid}"),
-            None => txid.to_string(),
-        }
-    );
+    println!("  Sent: {tx_link}");
     println!("Waiting for the transaction to confirm. Your funds are already on their way, so you can stop with Ctrl-C.");
     let payment_id = PaymentId(txid.to_byte_array());
     let mut last_sync: Option<Instant> = None;
@@ -975,5 +1011,12 @@ mod tests {
             parse_withdraw_address(&MAINNET.replace("f3t4", "f3t5"), Network::Bitcoin).is_err()
         );
         assert!(parse_withdraw_address("", Network::Bitcoin).is_err());
+        // Taproot is accepted; an anchor (P2A) address is not a wallet address.
+        assert!(parse_withdraw_address(
+            "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
+            Network::Bitcoin
+        )
+        .is_ok());
+        assert!(parse_withdraw_address("bc1pfeessrawgf", Network::Bitcoin).is_err());
     }
 }

@@ -19,7 +19,8 @@ use log::{error, info};
 use serde_json::json;
 
 use crate::{
-    balance, check_stop, parse_peer_address_overrides, record, seed_scan, Args, Cancelled, LDK_DIR,
+    balance, check_stop, parse_peer_address_overrides, record, seed_scan, withdraw_all, Args,
+    Cancelled, LDK_DIR,
 };
 
 /// How long to wait for a peer's `channel_reestablish` messages after connecting.
@@ -104,7 +105,25 @@ pub fn recover_from_seed(
             wait_for_closes(args, &requested, report, rx)?;
         }
         stage = "seed_scan";
-        scan_and_sweep(args, mnemonic, !peers.is_empty(), withdraw, report, rx)
+        let closing_lines =
+            scan_and_sweep(args, mnemonic, !peers.is_empty(), withdraw, report, rx)?;
+        if let Some(dest) = withdraw {
+            stage = "wallet_withdrawal";
+            // The payouts are recovered at this point, so a failure here is
+            // reported to the user and does not fail the recovery.
+            if let Err(e) = withdraw_wallet_funds(args, dir, mnemonic, dest, report, rx) {
+                if e.is::<Cancelled>() {
+                    return Err(e);
+                }
+                error!("failed to send the on-chain wallet funds: {:?}", e);
+                record(report, json!({"event":"wallet_withdrawal_failed"}))?;
+                println!("Could not check the on-chain wallet of your recovery phrase for other funds: {e:#}. If it holds funds, run again in a new folder with the same address, or restore the phrase in Alby Hub to use them.");
+            }
+        }
+        for line in closing_lines {
+            println!("{line}");
+        }
+        Ok(())
     };
     match steps() {
         Err(e) if e.is::<Cancelled>() => Ok(()),
@@ -123,6 +142,65 @@ fn sleep_unless_stopped(rx: &mpsc::Receiver<()>, duration: Duration) -> Result<(
         thread::sleep(Duration::from_millis(100));
     }
     check_stop(rx)
+}
+
+/// Starts an LDK node with this recovery phrase and no channels.
+fn start_node(args: &Args, dir: &Path, mnemonic: &Mnemonic) -> Result<ldk_node::Node> {
+    let mut builder = ldk_node::Builder::new();
+    builder
+        .set_entropy_bip39_mnemonic(mnemonic.clone(), None)
+        .set_network(args.ldk_network)
+        .set_storage_dir_path(
+            dir.join(LDK_DIR)
+                .to_str()
+                .ok_or(anyhow!("invalid LDK path"))?
+                .to_string(),
+        )
+        .set_chain_source_esplora(
+            args.esplora_server
+                .to_string()
+                .trim_end_matches('/')
+                .to_string(),
+            None,
+        )
+        .set_log_facade_logger();
+    let node = builder.build().context("failed to instantiate LDK node")?;
+    node.start().context("failed to start LDK node")?;
+    Ok(node)
+}
+
+/// Sends the funds that are already in the on-chain wallet of the recovery
+/// phrase to `dest`. The payouts are swept straight to `dest` and never pass
+/// through that wallet, so without this step its funds would stay behind.
+fn withdraw_wallet_funds(
+    args: &Args,
+    dir: &Path,
+    mnemonic: &Mnemonic,
+    dest: &bitcoin::Address,
+    report: &mut File,
+    rx: &mpsc::Receiver<()>,
+) -> Result<()> {
+    check_stop(rx)?;
+    println!("Checking the on-chain wallet of your recovery phrase for other funds...");
+    let node = start_node(args, dir, mnemonic)?;
+    let result = node
+        .sync_wallets()
+        .context("failed to synchronize the on-chain wallet")
+        .and_then(|()| {
+            let explorer_tx_base =
+                balance::explorer_tx_base(args.ldk_network, args.esplora_server.as_str());
+            withdraw_all(
+                &node,
+                dest,
+                &args.esplora_server,
+                explorer_tx_base.as_deref(),
+                report,
+                rx,
+            )
+        });
+    info!("stopping node");
+    node.stop().context("failed to stop LDK node")?;
+    result
 }
 
 /// Asks peers to force-close channels that are in no backup file.
@@ -144,26 +222,7 @@ fn request_peer_closures(
         "Asking {} peer(s) to force-close their channels with this node. This cannot be undone.",
         peers.len()
     );
-    let mut builder = ldk_node::Builder::new();
-    builder
-        .set_entropy_bip39_mnemonic(mnemonic.clone(), None)
-        .set_network(args.ldk_network)
-        .set_storage_dir_path(
-            dir.join(LDK_DIR)
-                .to_str()
-                .ok_or(anyhow!("invalid LDK path"))?
-                .to_string(),
-        )
-        .set_chain_source_esplora(
-            args.esplora_server
-                .to_string()
-                .trim_end_matches('/')
-                .to_string(),
-            None,
-        )
-        .set_log_facade_logger();
-    let node = builder.build().context("failed to instantiate LDK node")?;
-    node.start().context("failed to start LDK node")?;
+    let node = start_node(args, dir, mnemonic)?;
 
     let mut contact = || -> Result<Vec<String>> {
         let mut requested = Vec::new();
@@ -424,6 +483,8 @@ fn wait_for_sweeps(
     }
 }
 
+/// Scans for the payouts and sweeps them. Returns the lines to print when the
+/// whole recovery is done; they are empty unless a sweep was confirmed.
 fn scan_and_sweep(
     args: &Args,
     mnemonic: &Mnemonic,
@@ -431,7 +492,7 @@ fn scan_and_sweep(
     withdraw: Option<&bitcoin::Address>,
     report: &mut File,
     rx: &mpsc::Receiver<()>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let other_channels_hint = if peers_contacted {
         "If you have open channels with other peers, run again in a new folder with their addresses."
     } else {
@@ -471,7 +532,7 @@ fn scan_and_sweep(
     if scan.outputs().is_empty() {
         println!("No funds found. The scan only finds funds of channels that are closed.");
         println!("{other_channels_hint}");
-        return Ok(());
+        return Ok(Vec::new());
     }
     println!("Found {} payout(s) to recover:", scan.outputs().len());
     for output in scan.outputs() {
@@ -523,18 +584,19 @@ fn scan_and_sweep(
         )?);
     }
     if sweeps.is_empty() || !wait_for_sweeps(&scan, &sweeps, rx)? {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let recovered: u64 = sweeps.iter().map(|(_, sats)| sats).sum();
-    println!(
-        "Recovery completed successfully. {recovered} sats were recovered to {dest_name}{}.",
-        match withdraw {
-            Some(address) => format!(" {address}"),
-            None => String::new(),
-        }
-    );
-    println!("{other_channels_hint}");
-    Ok(())
+    Ok(vec![
+        format!(
+            "Recovery completed successfully. {recovered} sats were recovered to {dest_name}{}.",
+            match withdraw {
+                Some(address) => format!(" {address}"),
+                None => String::new(),
+            }
+        ),
+        other_channels_hint.to_string(),
+    ])
 }
 
 #[cfg(test)]
